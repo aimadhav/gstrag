@@ -3,9 +3,9 @@
 import math
 
 
-HYBRID_MODES = {"hybrid", "hybrid_jina"}
+HYBRID_MODES = {"hybrid", "hybrid_jina", "hybrid_local"}
 PINECONE_MODES = {"pinecone", "hybrid"}
-DENSE_MODES = {"jina", "pinecone"} | HYBRID_MODES
+DENSE_MODES = {"jina", "pinecone", "local"} | HYBRID_MODES
 RETRIEVERS = {"bm25"} | DENSE_MODES
 CANDIDATE_LIMIT = 40
 RRF_K = 60

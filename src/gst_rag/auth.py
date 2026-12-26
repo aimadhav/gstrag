@@ -47,8 +47,14 @@ class Settings:
     indierouter_model: str = "glm-5.3-flash"
     indierouter_allow_firm_content: bool = False
     indierouter_max_output_tokens: int = 4096
+    worker_concurrency: int = 1
+    retrieval_preload: bool = False
+    max_pending_queries: int = 200
+    max_pending_per_user: int = 5
 
     def __post_init__(self):
+        if not 1 <= self.worker_concurrency <= 8:
+            raise ValueError('GST_WORKER_CONCURRENCY must be between 1 and 8')
         if len(self.jwt_secret.encode()) < 32:
             raise ValueError("GST_JWT_SECRET must contain at least 32 bytes")
         if self.retriever not in RETRIEVERS:
@@ -101,6 +107,8 @@ class Settings:
             secret = path.read_text(encoding="utf-8").strip()
         return cls(root=root, db_path=root / "data/app/gstrag.sqlite3", jwt_secret=secret,
                    retriever=os.environ.get("GST_RETRIEVER", "bm25"),
+                   worker_concurrency=int(os.environ.get('GST_WORKER_CONCURRENCY', '2')),
+                   retrieval_preload=os.environ.get('GST_RETRIEVAL_PRELOAD', 'true').lower() == 'true',
                    pinecone_index=os.environ.get("PINECONE_INDEX_NAME", "gstrag-jina-v1"),
                    generation=os.environ.get("GST_GENERATION", "gemini"),
                    gemini_key=os.environ.get("GEMINI_API_KEY", "").strip() or None,

@@ -1,0 +1,9 @@
+# Recovery checkpoints
+
+The pre-rebuild application is committed locally as `3608877b` on `rebuild/newbharatgst`. The earlier repository HEAD was `1a8c9e39`. The baseline includes the previously uncommitted implementation, tests and audit documentation. Private data, credentials, vectors, PDFs and generated outputs are excluded from Git.
+
+For a clean rollback without deleting current work, run `git worktree add ../gstrag-baseline 3608877b`. Use separately configured storage or stop the current process before starting a rollback worker. Two queue owners must never share the same SQLite database. Do not use reset --hard to discard the rebuild.
+
+Runtime switches retain the original retrieval backend. `GST_RETRIEVER=hybrid` selects Pinecone, while `GST_RETRIEVER=hybrid_local` selects exact local vectors. `GST_WORKER_CONCURRENCY=1` retains one worker and `GST_RETRIEVAL_PRELOAD=false` disables preload. Existing provider and release policy settings remain available. A database backup and separate storage root are required before a live rollback because source rollback does not undo persisted data changes.
+
+The first GitHub push attempt failed with a connection error to github.com port 443. Until a later push succeeds, this checkpoint is local only.

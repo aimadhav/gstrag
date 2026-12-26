@@ -9,6 +9,7 @@ from uuid import uuid4
 log = logging.getLogger("gst_rag.request_timing")
 _id = ContextVar("gst_timing_id", default=None)
 _parent = ContextVar("gst_timing_parent", default=None)
+_accounting = ContextVar('gst_timing_accounting', default=None)
 
 
 def configure_timing():
@@ -38,9 +39,13 @@ def timed(name):
     parent = _parent.get()
     token = _parent.set(span)
     start = time.perf_counter()
+    wall_start = time.time()
+    outer = _accounting.get()
+    account = {'children': 0.0}
+    accounting_token = _accounting.set(account)
     outcome = {}
     log.info(json.dumps({'event': name + '.start', 'trace_id': _id.get(), 'span_id': span,
-                         'parent_span_id': parent}))
+                         'parent_span_id': parent, 'start_timestamp': wall_start}))
     def result(status=None):
         if isinstance(status, int):
             outcome['http_status'] = status
@@ -51,9 +56,14 @@ def timed(name):
         raise
     finally:
         elapsed = round((time.perf_counter() - start) * 1000, 2)
+        if outer is not None:
+            outer['children'] += elapsed
+        _accounting.reset(accounting_token)
         _parent.reset(token)
         log.info(json.dumps({'event': name + '.end', 'trace_id': _id.get(), 'span_id': span,
-                             'parent_span_id': parent, 'duration_ms': elapsed, **outcome}))
+                             'parent_span_id': parent, 'duration_ms': elapsed,
+                             'end_timestamp': time.time(),
+                             'exclusive_duration_ms': round(max(0, elapsed - account['children']), 2), **outcome}))
 
 
 def timed_http(name, send, *args, **kwargs):

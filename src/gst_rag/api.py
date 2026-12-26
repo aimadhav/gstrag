@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 import secrets
+import asyncio
 from typing import Annotated
 from typing import Literal
 from uuid import UUID
@@ -11,7 +12,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, HTTPException, Query, Header, Response, Request
 from pydantic import BaseModel, ConfigDict
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 import jwt
@@ -22,6 +23,8 @@ from .models import (AdminQuery, Credentials, Decision, Draft, NewUser, PlanChan
                      Revision, UserView, NotificationReview, SourceRejection, PublicationPrepare, PublicationActivate, UploadReservation, BookReview)
 from .notification_publication import Publications
 from .service import Corpus, RetrievalService, Worker
+from .worker_pool import WorkerPool
+from .process_owner import QueueOwner
 from .store import StateError, Store
 from .sync_jobs import SyncJobs, SyncWorker, import_notifications
 from .uploads import Uploads, UploadWorker, MAX_BYTES
@@ -65,6 +68,7 @@ def admin_query(row):
 
 def create_app(settings=None, store=None, service_factory=None, drafter=None, publications=None, sync_runner=None, upload_parser=None):
     configure_timing()
+    injected_drafter = drafter is not None
     settings = settings or Settings.local()
     store = store or Store(settings.db_path)
     drafter = drafter or DraftingService(settings)
@@ -74,6 +78,15 @@ def create_app(settings=None, store=None, service_factory=None, drafter=None, pu
                     NemoGuard(settings.nemo_enabled, lightning_primary=settings.nemo_lightning_primary,
                               nvidia_shadow=settings.nemo_nvidia_shadow,
                               nvidia_key=settings.nvidia_api_key, nvidia_model=settings.nemo_nvidia_model), telemetry)
+    if settings.worker_concurrency > 1 and not injected_drafter and service_factory is None:
+        worker = WorkerPool(store, lambda: RetrievalService(settings),
+            lambda: DraftingService(settings),
+            lambda: NemoGuard(settings.nemo_enabled, lightning_primary=settings.nemo_lightning_primary,
+                              nvidia_shadow=settings.nemo_nvidia_shadow, nvidia_key=settings.nvidia_api_key,
+                              nvidia_model=settings.nemo_nvidia_model),
+            lambda: Telemetry(settings.langfuse_enabled, capture_chat_io=settings.langfuse_capture_chat_io,
+                              capture_stage_io=settings.langfuse_capture_stage_io),
+            concurrency=settings.worker_concurrency, preload=settings.retrieval_preload)
     publications = publications or Publications(settings.root)
     uploads = Uploads(settings.root, publications, **({"parser": upload_parser} if upload_parser else {}))
     upload_worker = UploadWorker(uploads)
@@ -85,11 +98,20 @@ def create_app(settings=None, store=None, service_factory=None, drafter=None, pu
 
     @asynccontextmanager
     async def lifespan(app):
+        owner = QueueOwner(settings.db_path)
         try:
+            if settings.worker_enabled:
+                owner.acquire()
             if settings.notification_sync_enabled:
                 sync_worker.start()
             if settings.worker_enabled:
                 worker.start()
+                if settings.retrieval_preload:
+                    if isinstance(worker, WorkerPool):
+                        if not await asyncio.to_thread(worker.wait_ready, 60):
+                            raise RuntimeError('Retrieval workers failed startup readiness')
+                    else:
+                        worker.service = await asyncio.to_thread(worker.service_factory)
             if settings.upload_worker_enabled:
                 upload_worker.start()
             yield
@@ -97,6 +119,7 @@ def create_app(settings=None, store=None, service_factory=None, drafter=None, pu
             worker.close()
             sync_worker.close()
             upload_worker.close()
+            owner.close()
 
     app = FastAPI(title="Bharat GST review API", version="0.1.0", lifespan=lifespan,
                   description="Local resume project. Grounded low-risk answers are automatic; exceptional cases stay private for admin review.")
@@ -233,10 +256,37 @@ def create_app(settings=None, store=None, service_factory=None, drafter=None, pu
     def submit(body: Question, request: Request, user=Depends(current_user)):
         question = worker.guard.mask_input(body.question)
         row = store.enqueue(user["id"], question, body.as_of.isoformat() if body.as_of else None,
-                            list(dict.fromkeys(body.topic_ids)), str(body.parent_query_id) if body.parent_query_id else None)
+                            list(dict.fromkeys(body.topic_ids)), str(body.parent_query_id) if body.parent_query_id else None,
+                            max_pending=settings.max_pending_queries, max_per_user=settings.max_pending_per_user)
         request.state.query_id = row['id']
         worker.wake_event.set()
         return public_query(row)
+
+    @app.get('/events/queries')
+    async def query_events(request: Request, user=Depends(current_user)):
+        # Database work is off the ASGI event loop. Only public serialization is streamed.
+        async def events():
+            previous, sequence, ticks = None, 0, 0
+            while not await request.is_disconnected():
+                current = await asyncio.to_thread(store.user, user_id=user['id'])
+                if not current or not current['active']:
+                    return
+                try:
+                    token_user_id(request.headers.get('authorization', '').split(' ', 1)[-1], settings)
+                except Exception:
+                    return
+                rows = await asyncio.to_thread(store.queries, user_id=user['id'], limit=100)
+                payload = json.dumps([public_query(r) for r in rows], default=str)
+                if payload != previous:
+                    sequence += 1
+                    yield f'id: {sequence}\nevent: queries\ndata: {payload}\n\n'
+                    previous = payload
+                elif ticks % 15 == 0:
+                    yield ': heartbeat\n\n'
+                ticks += 1
+                await asyncio.sleep(1)
+        return StreamingResponse(events(), media_type='text/event-stream',
+                                 headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
     @app.get("/queries", response_model=list[QueryView])
     def list_queries(conversation_id: UUID | None = None, limit: int = Query(50, ge=1, le=100),

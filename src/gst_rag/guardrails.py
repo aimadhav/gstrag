@@ -192,10 +192,14 @@ class NemoGuard:
     def _load(self):
         if self.rails is not None:
             return
-        from nemoguardrails import LLMRails, RailsConfig
-        from nemoguardrails.actions import action
-        config = RailsConfig.from_path(str(Path(__file__).with_name('rails')))
-        self.rails = LLMRails(config, verbose=False)
+        from .request_timing import timed
+        with timed('nemo.imports'):
+            from nemoguardrails import LLMRails, RailsConfig
+            from nemoguardrails.actions import action
+        with timed('nemo.config_load'):
+            config = RailsConfig.from_path(str(Path(__file__).with_name('rails')))
+        with timed('nemo.runtime_construct'):
+            self.rails = LLMRails(config, verbose=False)
 
         @action(is_system_action=True)
         async def gst_mask_identifiers(context=None):

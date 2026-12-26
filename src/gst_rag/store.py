@@ -88,11 +88,15 @@ class Store:
                 raise StateError(404, "user_not_found")
         return self.user(user_id=user_id)
 
-    def enqueue(self, user_id, question, as_of, topics, parent_id=None):
+    def enqueue(self, user_id, question, as_of, topics, parent_id=None, max_pending=200, max_per_user=5):
         from .privacy import redact_sensitive
         question = redact_sensitive(question)
         now, query_id = self.clock(), str(uuid4())
         with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            pending = db.execute("SELECT user_id FROM queries WHERE status IN ('queued','processing') AND expires_at>?", (now,)).fetchall()
+            if len(pending) >= max_pending or sum(r['user_id'] == user_id for r in pending) >= max_per_user:
+                raise StateError(429, 'query_capacity_exceeded')
             parent = None
             if parent_id:
                 parent = db.execute("SELECT * FROM queries WHERE id=? AND user_id=?", (parent_id, user_id)).fetchone()

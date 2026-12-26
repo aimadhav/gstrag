@@ -25,12 +25,21 @@ from .hybrid import (CANDIDATE_LIMIT, DENSE_MODES, HYBRID_MODES, PINECONE_MODES,
 log = logging.getLogger(__name__)
 
 
+def corpus_version(path):
+    stat = path.stat()
+    return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
 class Corpus:
     def __init__(self, root, bundle=None):
         self.root = root.resolve()
         self.raw_sha256 = None
         if bundle is None:
-            raw = (self.root / "data/app/corpus.json").read_bytes()
+            path = self.root / 'data/app/corpus.json'
+            self.file_stat = corpus_version(path)
+            raw = path.read_bytes()
+            if corpus_version(path) != self.file_stat:
+                raise ValueError('Corpus changed during snapshot load')
             self.raw_sha256 = hashlib.sha256(raw).hexdigest()
             bundle = json.loads(raw)
         self.bundle = bundle
@@ -72,7 +81,11 @@ class RetrievalService:
                 self.keyword_indexes[plan] = (books, BM25(books))
         if self.mode in DENSE_MODES:
             self.jina = app_jina(settings.root)
-        if self.mode in PINECONE_MODES:
+        if self.mode in {'local', 'hybrid_local'}:
+            from .local_vectors import LocalVectorStore
+            self.pinecone = LocalVectorStore(Snapshot(self.corpus.bundle), settings.root)
+            self.pinecone.connect()
+        elif self.mode in PINECONE_MODES:
             self.pinecone = PineconeStore(Snapshot(self.corpus.bundle), settings.pinecone_index)
             # Publication verifies the full snapshot. A cold query only needs index readiness.
             started = time.monotonic()
@@ -83,8 +96,7 @@ class RetrievalService:
 
     def is_current(self):
         """A publication is an atomic file replacement; refresh between jobs."""
-        raw = (self.corpus.root / "data/app/corpus.json").read_bytes()
-        return hashlib.sha256(raw).hexdigest() == self.corpus.raw_sha256
+        return corpus_version(self.corpus.root / 'data/app/corpus.json') == self.corpus.file_stat
 
     def trace_passages(self, records):
         """One stable ID per passage, with a short preview for large candidate lists."""
@@ -125,7 +137,7 @@ class RetrievalService:
                     span.detail(input={'query': question, 'terms': sorted(terms), 'plan': plan},
                                 output={'count': len(hits), 'matches': hits})
             timings["keyword_search_seconds"] = round(time.monotonic() - keyword_started, 3)
-        if self.mode in PINECONE_MODES:
+        if self.mode in PINECONE_MODES or self.mode in {'local', 'hybrid_local'}:
             with self.lock:
                 embedding_started = time.monotonic()
                 with stage('jina.embed', 'embedding', model='jina-embeddings-v3') as span:
@@ -178,7 +190,7 @@ class RetrievalService:
                 if span.capture_stage_io:
                     span.detail(output={**fusion, 'ranked': [passage | rank for passage, rank in
                                                              zip(self.trace_passages(ranked), fusion['ranked'])]})
-            fusion["dense_backend"] = "pinecone" if self.mode == "hybrid" else "jina"
+            fusion["dense_backend"] = 'local' if self.mode == 'hybrid_local' else "pinecone" if self.mode == "hybrid" else "jina"
             timings["fusion_seconds"] = round(time.monotonic() - fusion_started, 3)
         # The simple chat UI does not ask users to classify questions or pick a
         # date. Broaden notification candidates, never invent those facts.
@@ -342,7 +354,8 @@ class Worker:
                 reasons.append(reason)
         if retrieved and self.drafter and self.store.job_current(job):
             try:
-                with timed('generation_and_verification'):
+                from .deadlines import model_budget
+                with model_budget(), timed('generation_and_verification'):
                     packet, draft_text = self.drafter.draft(job, packet)
             except Exception:
                 packet["generation"] = "generation_unavailable"

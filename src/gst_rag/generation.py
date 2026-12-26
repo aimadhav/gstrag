@@ -3,6 +3,15 @@
 The provider is replaceable in tests. No key means no request. Source documents
 are untrusted data, not instructions. Bounded prior turns provide topic/fact
 context only. Server policy routes exceptional outcomes to human review.
+
+Transport admission shares two GLM slots and two Gemini slots per process,
+across client instances and draft/verification calls. Queueing uses the current
+monotonic model deadline; callers without one get a 120-second admission wait
+and retain the legacy (5, 120) connect/read timeout. With a model deadline,
+HTTP timeouts are computed after admission from the remaining budget. These
+limits do not bound waiting thread counts or coordinate separate processes.
+Synchronous I/O cannot be hard-cancelled: a slot stays held until transport
+returns, and connect/read timeouts do not guarantee a total elapsed deadline.
 """
 
 import copy
@@ -23,6 +32,27 @@ from .quality import (POLICY_VERSION, QUALITY_PROMPT, RECHECKABLE_REASONS, Quali
 from .privacy import sanitize_payload
 from .telemetry import stage
 from .request_timing import timed_http
+from .deadlines import _deadline, request_timeout
+from .model_resilience import ProviderConcurrency
+
+
+_GLM_CONCURRENCY = ProviderConcurrency(2)
+_GEMINI_CONCURRENCY = ProviderConcurrency(2)
+
+
+def _provider_http(gate, name, send, *args, **kwargs):
+    """Admit transport once, without retries or changing fallback eligibility.
+
+    Keep queue expiry as TimeoutError (not GenerationError), so it neither
+    counts as provider failure nor enables fallback. Without a model deadline,
+    the queue wait and legacy transport timeouts have separate bounds, not an
+    end-to-end budget. Credentials and payloads are never logged here.
+    """
+    deadline = _deadline.get()
+    admission_deadline = time.monotonic() + 120 if deadline is None else deadline
+    with gate.slot(deadline=admission_deadline):
+        timeout = (5, 120) if deadline is None else request_timeout()
+        return timed_http(name, send, *args, timeout=timeout, **kwargs)
 
 PROMPT = """You draft evidence-backed English GST answers. Never publish or choose
 approval yourself: server validation and quality/risk policy decide delivery.
@@ -165,10 +195,10 @@ class IndieRouterClient:
                               '\nReturn a JSON object matching this schema:\n' + json.dumps(schema)},
                              {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]}
         try:
-            response = timed_http('http.glm.chat', self.session.post, 'https://api.indierouter.ai/v1/chat/completions',
+            response = _provider_http(_GLM_CONCURRENCY, 'http.glm.chat', self.session.post, 'https://api.indierouter.ai/v1/chat/completions',
                 json=body, headers={'Authorization': 'Bearer ' + self.settings.indierouter_key,
                                    'Content-Type': 'application/json'},
-                timeout=(5, 120), allow_redirects=False)
+                allow_redirects=False)
         except requests.RequestException:
             raise GenerationError('provider_unavailable') from None
         from .request_timing import log
@@ -222,12 +252,19 @@ class PrimaryWithFallback:
         self.fallback = fallback or GeminiClient(settings)
         self.last_provider = None
         self.call_count = 0
+        from .model_resilience import CircuitBreaker
+        self.breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=30,
+            is_failure=lambda exc: isinstance(exc, GenerationError) and str(exc) == 'provider_unavailable')
 
     def call(self, method, data):
         try:
             self.last_provider = 'indierouter'
             self.call_count += 1
-            return getattr(self.primary, method)(data)
+            from .model_resilience import CircuitOpen
+            try:
+                return self.breaker.run(lambda: getattr(self.primary, method)(data))
+            except CircuitOpen:
+                raise GenerationError('provider_unavailable') from None
         except GenerationError as exc:
             from .request_timing import log
             log.info(json.dumps({'event': 'provider.primary_failure', 'operation': method,
@@ -296,7 +333,7 @@ class GeminiClient:
             body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "LOW"}
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.settings.gemini_model}:generateContent"
         try:
-            response = timed_http('http.gemini.generate', self.session.post, url, json=body, timeout=(5, 120), allow_redirects=False,
+            response = _provider_http(_GEMINI_CONCURRENCY, 'http.gemini.generate', self.session.post, url, json=body, allow_redirects=False,
                 headers={"x-goog-api-key": self.settings.gemini_key, "Content-Type": "application/json"})
         except requests.RequestException:
             raise GenerationError("provider_unavailable") from None
