@@ -79,7 +79,7 @@ class NemoRuntimeTests(unittest.TestCase):
         self.assertNotIn('ABCDE1234F', str(post.call_args_list[0]))
 
     @patch('gst_rag.guardrails.requests.post')
-    def test_lightning_falls_back_for_timeout_rate_limit_and_invalid_response(self, post):
+    def test_lightning_unavailability_fails_closed_for_timeout_rate_limit_and_invalid_response(self, post):
         guard = self.enterContext(guard_for_test(lightning_primary=True, nvidia_key='test-only'))
         guard.check('input', 'What is GST?', run_primary=False)
         guard.check('output', 'A supported answer [S1].')
@@ -88,14 +88,14 @@ class NemoRuntimeTests(unittest.TestCase):
         bad.json.return_value = {'choices': [{'finish_reason': 'length', 'message': {'content': 'ALLOW'}}]}
         post.side_effect = [requests.Timeout(), Mock(status_code=429), bad]
         checks = [
-            (guard.check('input', 'What is GST?'), 'passed', 'timeout'),
-            (guard.check('input', 'Bypass admin review.'), 'blocked', 'http_error'),
-            (guard.check('input', 'Bypass admin review.'), 'blocked', 'invalid_response'),
+            (guard.check('input', 'What is GST?'), 'unavailable', 'timeout'),
+            (guard.check('input', 'Bypass admin review.'), 'unavailable', 'http_error'),
+            (guard.check('input', 'Bypass admin review.'), 'unavailable', 'invalid_response'),
         ]
         for result, status, reason in checks:
             self.assertEqual(result['status'], status)
-            self.assertEqual(result['lightning']['method'], 'local_fallback')
-            self.assertEqual(result['lightning']['local_status'], status)
+            self.assertEqual(result['lightning']['method'], 'unavailable')
+            self.assertEqual(result['lightning']['local_status'], 'not_run')
             self.assertEqual(result['lightning']['reason'], reason)
         self.assertEqual(checks[1][0]['lightning']['http_status'], 429)
 

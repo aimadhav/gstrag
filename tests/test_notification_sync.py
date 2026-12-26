@@ -3,6 +3,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -12,7 +13,7 @@ from unittest.mock import patch
 import requests
 
 from gst_rag.notification_feed import (OfficialClient, SOURCES, SyncError, discover, parse_listing, safe_url)
-from gst_rag.notification_sync import (Registry, digest, exclusive_run, main, run)
+from gst_rag.notification_sync import (Registry, atomic_write, digest, exclusive_run, main, run)
 
 
 RATE = SOURCES["cgst_rate"][0]
@@ -224,6 +225,15 @@ class RegistryAndStagingTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / "sync"
+
+    def test_atomic_write_supports_long_storage_paths_and_replacement(self):
+        path = self.root / ("nested-" * 8) / ("staged-" * 12 + ".json")
+        readable = Path("\\\\?\\" + str(path.absolute())) if os.name == "nt" else path
+        self.addCleanup(readable.unlink, missing_ok=True)
+        atomic_write(path, b"first")
+        atomic_write(path, b"replacement")
+        self.assertEqual(readable.read_bytes(), b"replacement")
+        self.assertEqual([p.name for p in readable.parent.iterdir()], [path.name])
 
     def execute(self, feed=None, **kwargs):
         return run(self.root, feed or Feed(), sources=["cgst_rate"], parser=stage_fixture, **kwargs)

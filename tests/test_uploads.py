@@ -1,6 +1,7 @@
 """Synthetic upload/replacement checks. No user PDF, provider call or real approval."""
 from io import BytesIO
 import json
+import threading
 import time
 import unittest
 
@@ -92,6 +93,37 @@ class PdfValidationTests(unittest.TestCase):
 
 
 class UploadTests(UploadFixture):
+    def test_idle_poll_does_not_take_shared_mutation_lock(self):
+        with exclusive_run(self.uploads.sync_root):
+            self.assertFalse(self.uploads.process_one())
+
+    def test_worker_readiness_waits_for_startup_recovery(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowRecovery:
+            sync_root = self.uploads.sync_root
+
+            def recover(inner):
+                entered.set()
+                release.wait(2)
+
+            def process_one(inner):
+                return False
+
+        worker = UploadWorker(SlowRecovery())
+        worker.thread = threading.Thread(target=worker._loop, daemon=True)
+        worker.thread.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertFalse(worker.started.wait(.05))
+            self.assertFalse(worker.ready)
+            release.set()
+            self.assertTrue(worker.started.wait(1))
+            self.assertTrue(worker.ready)
+        finally:
+            release.set()
+            worker.close()
+
     def test_reservation_does_not_write_pdf_or_change_active_corpus(self):
         row, _ = self.reserve()
         self.assertEqual(row["status"], "awaiting_upload")

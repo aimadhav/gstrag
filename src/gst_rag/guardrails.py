@@ -157,9 +157,9 @@ class NemoGuard:
                 method = 'lightning'
                 allowed = verdict['status'] == 'clear'
             else:
-                method = 'local_fallback'
-                allowed = input_allowed(text)
-            verdict = verdict | {'method': method, 'local_status': 'not_run' if method == 'lightning'
+                method = 'unavailable'
+                allowed = False
+            verdict = verdict | {'method': method, 'local_status': 'not_run' if method in {'lightning', 'unavailable'}
                                  else 'passed' if allowed else 'blocked'}
             decision.update(verdict)
             span.update(metadata=verdict)
@@ -252,6 +252,8 @@ class NemoGuard:
                 status = 'unavailable'
                 self.status = 'unavailable'
             method = (decision or {}).get('method', 'local')
+            if method == 'unavailable':
+                status = 'unavailable'
             span.update(metadata={'status': status, 'method': method})
             if span.capture_stage_io:
                 rule = input_block_reason if direction == 'input' else output_block_reason

@@ -210,6 +210,11 @@ class Uploads:
             registry.db.commit()
 
     def process_one(self):
+        # Idle polling must not contend with the first upload reservation.
+        # Recheck under the mutation lock before claiming any queued work.
+        with self.registry() as registry:
+            if not registry.db.execute("SELECT 1 FROM versions WHERE status='uploaded_queued' AND id IN (SELECT version_id FROM admin_uploads) LIMIT 1").fetchone():
+                return False
         # Caller owns the upload worker lifetime lock; importer/publication use this same mutation lock.
         with exclusive_run(self.sync_root), self.registry() as registry:
             row = registry.db.execute("SELECT * FROM versions WHERE status='uploaded_queued' AND id IN (SELECT version_id FROM admin_uploads) ORDER BY created_at LIMIT 1").fetchone()
@@ -290,11 +295,11 @@ class UploadWorker:
         try:
             with exclusive_run(self.uploads.sync_root / "upload-worker"):
                 recovered = False
-                self.ready = True; self.started.set()
                 while not self.stop.is_set():
                     self.wake.clear()
                     try:
                         if not recovered: self.uploads.recover(); recovered = True
+                        self.ready = True; self.started.set()
                         if self.uploads.process_one(): continue
                     except SyncError:
                         pass  # importer/publication owns the shared mutation lock; retry later.

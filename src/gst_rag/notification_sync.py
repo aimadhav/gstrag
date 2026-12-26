@@ -29,6 +29,12 @@ def digest(data):
 
 
 def atomic_write(path, data):
+    # Windows sandbox temp roots can push the UUID-suffixed file past MAX_PATH.
+    # Use extended absolute paths for all atomic-write operations, including mkdir.
+    if os.name == "nt":
+        absolute = str(path.absolute())
+        if not absolute.startswith("\\\\?\\"):
+            path = Path("\\\\?\\UNC\\" + absolute[2:] if absolute.startswith("\\\\") else "\\\\?\\" + absolute)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     try:

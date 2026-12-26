@@ -14,7 +14,7 @@ The target below 10 ms p95 is not achieved for the full Pro adapter. Full RAG in
 
 New integration tests exercise real API factory selection, isolated Plus/Pro request queues, private draft suppression, SSE public serialization, admission limits, provider circuit behavior, model-budget expiry, process ownership, and snapshot access-time stability. Synthetic provider tests prove control flow and boundaries, not GST answer correctness.
 
-The first full backend discovery ran 581 tests and reported 7 failures and 63 errors. The timeout compatibility assertion and snapshot access-time bug were corrected. Notification staging/upload fixture failures are being investigated separately and must pass before a green whole-repository claim. Final test results are recorded in the execution log once available.
+The first full backend discovery ran 581 tests and reported 7 failures and 63 errors. The timeout compatibility assertion and snapshot access-time bug were corrected. The ingestion investigation found Windows atomic-write path length and upload-worker startup/idle-lock defects and added regression coverage. Final discovery passed all **613 tests** in **276.688 seconds**. The frontend suite passed all **120 tests**. These results establish regression success, not a full latency or answer-accuracy claim.
 
 ## Remaining measurement gates
 
@@ -31,3 +31,7 @@ Submit-to-result time was 61.224 seconds. Of that, 42.443 seconds occurred befor
 Pro returned `pending_review` in 4.222 seconds with both ICAI and firm evidence retrieved. Generation was blocked by `firm_content_requires_privacy_opt_in` from the existing provider export configuration. It did not perform Pro draft generation. This verifies that configuration gate, not a successful Pro answer. No privacy flag was enabled to force a passing result.
 
 The full live result does not meet the five-second target. Backend/API regression success is independent of that target. The next latency experiments need repeated ready-state questions and a measured evaluation of reranker/provider settings before reducing verification work or changing model prompts.
+
+## Synthetic queue burst
+
+A 20-job isolated SQLite queue burst used a synthetic 100 ms I/O wait inside retrieval and no model calls. It exercised the real WorkerPool and claim/finish path. One slot finished in 4.389 seconds with peak active retrieval 1. Two slots finished in 1.959 seconds with peak 2. Four slots finished in 1.227 seconds with observed peak 3. All 20 jobs completed in every run. This demonstrates bounded overlapping I/O and improved burst drain time on this machine. It is not a prediction of provider throughput, rate-limit capacity or live answer latency. The saved metrics are `tmp/rebuild-queue-load.json`.

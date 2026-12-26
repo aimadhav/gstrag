@@ -4,6 +4,7 @@ No government source is approved and no live provider/account is used.
 """
 
 import copy
+import hashlib
 from contextlib import redirect_stdout
 import io
 import json
@@ -227,6 +228,38 @@ class SourceReviewTests(Fixture):
 
 
 class PublicationTests(Fixture):
+    def _check_cached_local_publication(self, mode):
+        from gst_rag.local_vectors import LocalVectorStore
+        from gst_rag.vector_store import Jina
+
+        publication = self.prepared()
+        root = self.root
+
+        def key(text):
+            return hashlib.sha256(json.dumps([Jina.model, "retrieval.passage", text], ensure_ascii=False).encode()).hexdigest()
+
+        class CachedJina:
+            def encode(inner, texts, task):
+                self.assertEqual(task, "retrieval.passage")
+                write_json(root / "data/app/cache/jina_cache.json", {key(text): VECTOR for text in texts})
+                return [VECTOR] * len(texts)
+
+        def no_remote(*args):
+            raise AssertionError("Remote store forbidden")
+
+        self.publisher.index(publication["id"], mode, jina_factory=lambda root: CachedJina(), store_factory=no_remote)
+        self.publisher.activate(publication["id"], self.base, self.actor, mode, store_factory=no_remote)
+        local = LocalVectorStore(Snapshot(json.loads(self.active_path.read_bytes())), root)
+        local.connect()
+        self.assertEqual({r["source_type"] for r, _ in local.search(VECTOR, "plus")}, {"icai_book", "notification"})
+        self.assertEqual({r["source_type"] for r, _ in local.search(VECTOR, "pro")}, {"icai_book", "firm_book", "notification"})
+
+    def test_cached_local_publication_preserves_plan_access(self):
+        self._check_cached_local_publication("local")
+
+    def test_cached_hybrid_local_publication_preserves_plan_access(self):
+        self._check_cached_local_publication("hybrid_local")
+
     def test_unreviewed_source_never_prepares(self):
         with self.assertRaisesRegex(StateError, "source_review_missing"):
             self.publisher.prepare([self.version], self.base, self.actor)

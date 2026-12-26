@@ -55,6 +55,8 @@ class Settings:
     def __post_init__(self):
         if not 1 <= self.worker_concurrency <= 8:
             raise ValueError('GST_WORKER_CONCURRENCY must be between 1 and 8')
+        if not 1 <= self.max_pending_per_user <= self.max_pending_queries <= 10000:
+            raise ValueError('Pending query limits must be positive and per-user <= global <= 10000')
         if len(self.jwt_secret.encode()) < 32:
             raise ValueError("GST_JWT_SECRET must contain at least 32 bytes")
         if self.retriever not in RETRIEVERS:
@@ -109,6 +111,8 @@ class Settings:
                    retriever=os.environ.get("GST_RETRIEVER", "bm25"),
                    worker_concurrency=int(os.environ.get('GST_WORKER_CONCURRENCY', '2')),
                    retrieval_preload=os.environ.get('GST_RETRIEVAL_PRELOAD', 'true').lower() == 'true',
+                   max_pending_queries=int(os.environ.get('GST_MAX_PENDING_QUERIES', '200')),
+                   max_pending_per_user=int(os.environ.get('GST_MAX_PENDING_PER_USER', '5')),
                    pinecone_index=os.environ.get("PINECONE_INDEX_NAME", "gstrag-jina-v1"),
                    generation=os.environ.get("GST_GENERATION", "gemini"),
                    gemini_key=os.environ.get("GEMINI_API_KEY", "").strip() or None,

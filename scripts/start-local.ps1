@@ -1,4 +1,4 @@
-param()
+param([ValidateRange(15,300)][int]$StartupTimeoutSeconds = 120)
 $ErrorActionPreference = 'Stop'
 $taskGstRoot = Split-Path -Parent $PSScriptRoot
 $taskGstPython = Join-Path $taskGstRoot '.venv/Scripts/python.exe'
@@ -29,7 +29,8 @@ try {
         $taskGstFrontend.Id | Set-Content -LiteralPath (Join-Path $taskGstRuntime 'frontend.pid')
     }
     $taskGstReady = $false
-    for ($taskGstAttempt = 0; $taskGstAttempt -lt 20; $taskGstAttempt++) {
+    $taskGstStartupClock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($taskGstStartupClock.Elapsed.TotalSeconds -lt $StartupTimeoutSeconds) {
         try {
             $taskGstHealth = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 1
             $taskGstPage = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:5173/' -TimeoutSec 1
