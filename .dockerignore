@@ -1,0 +1,18 @@
+# Allowlist: local customer data, credentials, PDFs, UI and caches never enter context.
+**
+!Dockerfile
+!.dockerignore
+!pyproject.toml
+!uv.lock
+!src/
+!src/gst_rag/
+!src/gst_rag/**/*.py
+!src/gst_rag/*.py
+!src/gst_rag/rails/
+!src/gst_rag/rails/*.yml
+!src/gst_rag/rails/*.co
+!deploy/
+!deploy/start.py
+!deploy/cache_assets.py
+!deploy/assets.json
+!deploy/check_lock.py

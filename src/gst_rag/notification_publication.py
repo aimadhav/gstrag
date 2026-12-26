@@ -14,21 +14,15 @@ import time
 from .benchmark import BM25, normalize
 from .ingestion import read_json
 from .models import NotificationReview
+from .notification_identity import (GAZETTE_PREFIX, PUBLICATION_MAX_SOURCES, RATE_SCOPE, SERIES,
+                                    gazette_numbers, notification_title, references)
 from .notification_sync import Registry, atomic_write, digest, exclusive_run, now
 from .notification_feed import SyncError
 from .notifications import english_date, source_items
 from .service import Corpus
 from .store import StateError
 from .vector_store import DEFAULT_INDEX, PineconeStore, Snapshot, app_jina
-
-
-SERIES = {"central_tax": "Central Tax", "central_tax_rate": "Central Tax (Rate)"}
-REFERENCE = re.compile(r"\b(\d{1,3})\s*/\s*(\d{4})\s*[-–—]?\s*Central\s+Tax(\s*\(\s*Rate\s*\))?", re.I)
-
-
-def references(text):
-    return {f"{'central_tax_rate' if rate else 'central_tax'}:{int(n)}/{year}"
-            for n, year, rate in REFERENCE.findall(text) if int(n)}
+from .hybrid import HYBRID_MODES, PINECONE_MODES, RETRIEVERS
 
 
 def tokenizer_local():
@@ -161,17 +155,25 @@ class Publications:
         candidate = staged["candidate"]
         if candidate["kind"] != "notification" or candidate["series"] not in SERIES or not candidate.get("number"):
             raise StateError(422, "corrigendum_or_series_requires_separate_policy")
-        if review["effective_from"] < review["issued_on"]:
+        retrospective = review["effective_from"] < review["issued_on"]
+        if retrospective and not review.get("retrospective_effect_confirmed"):
             raise StateError(422, "retrospective_effect_requires_separate_policy")
         items = source_items(directory)
         anchors = [a for a in review["anchors"].values() if a]
-        for anchor in anchors:
+        excerpts = [a for clause in review["clauses"] for a in clause.get("source_excerpts", [])]
+        for anchor in anchors + excerpts:
             item = items.get(anchor["source_ref"])
             if (not item or anchor["pages"] != item["pages"] or normalize(anchor["quote"]) not in normalize(item["text"])
                     or not item["pages"] or any(p < 1 or p > manifest["page_count"] for p in item["pages"])):
                 raise StateError(422, "review_anchor_not_on_claimed_source_page")
         key = f"{candidate['series']}:{candidate['number']}/{candidate['year']}"
-        if key not in references(review["anchors"]["identity"]["quote"]):
+        identity_quote = review["anchors"]["identity"]["quote"]
+        if candidate["series"] in GAZETTE_PREFIX:
+            identity_supported = (gazette_numbers(candidate["series"], identity_quote) == {candidate["number"]}
+                                  and review["issued_on"].startswith(f"{candidate['year']}-"))
+        else:
+            identity_supported = key in references(identity_quote)
+        if not identity_supported:
             raise StateError(422, "notification_identity_not_supported")
         for field in ["issued_on", "effective_from"]:
             try:
@@ -180,6 +182,11 @@ class Publications:
                 raise StateError(422, "review_date_evidence_ambiguous") from None
             if supported_date != review[field]:
                 raise StateError(422, "review_date_not_supported")
+        if retrospective:
+            effective_quote = normalize(review["anchors"]["effective_from"]["quote"]).lower()
+            if not re.search(r"\bthis notification shall (?:(?:come into (?:effect|force)|take effect) from|"
+                             r"be deemed to have come into force (?:on|from))\b", effective_quote):
+                raise StateError(422, "retrospective_effect_requires_separate_policy")
         if review["amends"]:
             anchor = review["anchors"]["amends"]
             if not anchor or review["amends"] not in references(anchor["quote"]) or review["amends"] == key:
@@ -198,9 +205,11 @@ class Publications:
                                                   for p in items[ref]["pages"]) for ref in clause["source_refs"]):
                 raise StateError(422, "clause_source_missing_page_provenance")
             spans = list(anchors) + [{k: items[ref][k] for k in ["source_ref", "pages"]} | {"quote": items[ref]["text"]}
-                                     for ref in clause["source_refs"]]
+                                     for ref in clause["source_refs"]] + clause.get("source_excerpts", [])
             text = "\n\n".join(dict.fromkeys(span["quote"] for span in spans))
-            heading = f"Notification {candidate['number']}/{candidate['year']} {SERIES[candidate['series']]}"
+            heading = (notification_title(candidate["series"], candidate["number"], candidate["year"])
+                       if candidate["series"] in GAZETTE_PREFIX else
+                       f"Notification {candidate['number']}/{candidate['year']} {SERIES[candidate['series']]}")
             embedding = f"{heading} | issued {review['issued_on']} | effective {review['effective_from']}\n{clause['subject']}\n{text}"
             count = len(tokenizer.encode(embedding, add_special_tokens=False))
             if count > 512:
@@ -208,15 +217,17 @@ class Publications:
             records.append({"chunk_id": f"{manifest['document_id']}:publication-v1:{review_hash[:16]}:{clause['id']}",
                 "document_id": manifest["document_id"], "source_type": "notification", "plan_required": "plus",
                 "variant": "reviewed_notification_publication_v1", "text": text, "embedding_text": embedding,
+                **({"truncated_for_budget": True} if clause.get("fragment_review_only") else {}),
                 "headings": [heading, clause["subject"]], "token_count": count,
                 "pages": sorted({p for span in spans for p in span["pages"]}),
                 "source_refs": list(dict.fromkeys(span["source_ref"] for span in spans)), "evidence_spans": spans,
                 "notification": {"key": key, "issued_on": review["issued_on"], "effective_from": review["effective_from"],
                     "effective_to": None, "amends": review["amends"], "topic_id": clause["topic_id"],
                     "provisions": clause["provisions"], "operative_change": clause["operative_change"],
-                    "conditions": "Full selected source items retained; admin attests clause completeness",
+                    "conditions": ("Exact source fragment; consult the full provision before releasing an answer"
+                                   if clause.get("fragment_review_only") else "Full selected source items retained; admin attests clause completeness"),
                     "exceptions": "Selected clauses only; no global absence-of-exceptions claim",
-                    "chain_complete": False, "supersession_status": "not_established", "rate_scope": "cgst_only",
+                    "chain_complete": False, "supersession_status": "not_established", "rate_scope": RATE_SCOPE[candidate["series"]],
                     "review_status": "admin_source_reviewed_not_answer_approved", "source_url": candidate["pdf_url"],
                     "reviewer_id": reviewer_id, "review_sha256": review_hash}})
         return records
@@ -317,7 +328,7 @@ class Publications:
 
     def prepare(self, version_ids, base_sha256, actor):
         require_admin(actor)
-        if not version_ids or len(version_ids) > 10 or len(set(version_ids)) != len(version_ids):
+        if not version_ids or len(version_ids) > PUBLICATION_MAX_SOURCES or len(set(version_ids)) != len(version_ids):
             raise StateError(422, "invalid_publication_versions")
         with self.registry(mutate=True) as registry:
             raw = (self.root / "data/app/corpus.json").read_bytes()
@@ -394,7 +405,7 @@ class Publications:
 
     def index(self, publication_id, mode, index_name=DEFAULT_INDEX, store_factory=PineconeStore, jina_factory=app_jina):
         """Trusted local-operator command, not an HTTP route. No automatic creation."""
-        if mode not in {"bm25", "jina", "pinecone"}:
+        if mode not in RETRIEVERS:
             raise StateError(422, "invalid_publication_mode")
         with self.registry(mutate=True) as registry:
             row, bundle = self._publication(registry, publication_id)
@@ -408,6 +419,10 @@ class Publications:
                 snapshot = Snapshot(bundle)
                 embeddings, embedding_sha = None, None
                 counts = {kind: sum(r["source_type"] == kind for r in bundle["records"]) for kind in ["icai_book", "firm_book", "notification"]}
+                if mode in HYBRID_MODES:
+                    for plan in ("plus", "pro"):
+                        BM25([r for r in bundle["records"] if r["source_type"] == "icai_book"
+                              or (plan == "pro" and r["source_type"] == "firm_book")])
                 if mode == "bm25":
                     BM25(bundle["records"])
                 else:
@@ -419,7 +434,7 @@ class Publications:
                     raw = encoded(embeddings)
                     atomic_write(self._folder(publication_id) / "embeddings.json", raw)
                     embedding_sha = digest(raw)
-                    if mode == "pinecone":
+                    if mode in PINECONE_MODES:
                         remote = store_factory(snapshot, index_name)
                         remote.connect()
                         remote.upsert(embeddings)
@@ -432,7 +447,7 @@ class Publications:
                                     raise
                                 time.sleep(2)
                 registry.db.execute("""UPDATE publications SET state='verified',mode=?,index_name=?,embeddings_sha256=?,
-                    verified_counts=?,error=NULL WHERE id=?""", (mode, index_name if mode == "pinecone" else None,
+                    verified_counts=?,error=NULL WHERE id=?""", (mode, index_name if mode in PINECONE_MODES else None,
                                                               embedding_sha, json.dumps(counts), publication_id))
                 registry.db.commit()
             except Exception:
@@ -446,7 +461,7 @@ class Publications:
         require_admin(actor)
         with self.registry(mutate=True) as registry:
             row, bundle = self._publication(registry, publication_id)
-            if row["state"] not in {"verified", "active"} or row["mode"] != mode or (mode == "pinecone" and row["index_name"] != index_name):
+            if row["state"] not in {"verified", "active"} or row["mode"] != mode or (mode in PINECONE_MODES and row["index_name"] != index_name):
                 raise StateError(409, "publication_not_verified_for_current_retriever")
             if row["base_sha256"] != base_sha256:
                 raise StateError(409, "publication_base_digest_mismatch")
@@ -465,7 +480,7 @@ class Publications:
                     embeddings = [PineconeStore.vector(v) for v in json.loads(raw)]
                     if len(embeddings) != len(bundle["records"]):
                         raise ValueError("embedding count")
-                    if mode == "pinecone":
+                    if mode in PINECONE_MODES:
                         remote = store_factory(Snapshot(bundle), index_name)
                         remote.connect()
                         remote.verify_records(embeddings)
@@ -516,7 +531,7 @@ def main(argv=None):
     index = commands.add_parser("index", help="Verify/index a prepared snapshot; no active corpus replacement")
     index.add_argument("publication_id")
     index.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
-    index.add_argument("--mode", required=True, choices=["bm25", "jina", "pinecone"])
+    index.add_argument("--mode", required=True, choices=sorted(RETRIEVERS))
     index.add_argument("--index-name")
     index.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)

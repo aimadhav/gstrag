@@ -72,6 +72,10 @@ def verify_heldout_freeze(args, report):
         raise ValueError("Held-out results already exist; preserve them and do not retune/re-score this frozen experiment")
 
 
+def bm25_terms(text):
+    return set(re.findall(r"\w+", normalize(text)))
+
+
 class BM25:
     def __init__(self, records):
         self.frequencies = [Counter(re.findall(r"\w+", normalize(r["embedding_text"]))) for r in records]
@@ -81,7 +85,7 @@ class BM25:
         self.idf = {word: math.log(1 + (len(records) - n + .5) / (n + .5)) for word, n in df.items()}
 
     def scores(self, question):
-        words = set(re.findall(r"\w+", normalize(question)))
+        words = bm25_terms(question)
         values = []
         for freq, length in zip(self.frequencies, self.lengths):
             score = 0.0
@@ -110,6 +114,8 @@ class Jina:
         self.requests = 0
 
     def encode(self, texts, task):
+        from .privacy import redact_sensitive
+        texts = [redact_sensitive(text) for text in texts]
         import requests
         import numpy as np
         keys = [hashlib.sha256(json.dumps([self.model, task, text], ensure_ascii=False).encode()).hexdigest() for text in texts]

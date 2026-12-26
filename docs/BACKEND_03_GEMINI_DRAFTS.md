@@ -1,10 +1,14 @@
-# Gemini private drafts: implemented without a live API key
+# Gemini private drafts
+
+**Latest prompt/context experiment:** complete original chunks now prevent the observed query-time definition truncation. A stricter prompt passed 16/18 development observations, including all synthetic cases, but only 1/3 real-book responses met the evidence contract. Validation and approval remain unchanged; reliable generation is not established. See [the complete measured findings](BACKEND_10_PROMPT_CONTEXT_EVAL.md). The 27 October milestones below are earlier observations.
+
+**27 October repair update:** the nested-array schema rejection is fixed. Real Pinecone retrieval and Gemini 3.5 produced a validated private draft, passing **10/10 workflow checks**; all **377 offline Python tests** pass. Gemini 3.7 accepted the corrected structured probe but timed out on real evidence, so the verified 3.5 default remains. See [the before/after explanation and live findings](BACKEND_08_GEMINI_LIVE_CHECK.md). The original milestone results below are historical; no legal-answer accuracy result or browser/deployment verification is claimed.
 
 Completed 22 October 2026. **207 tests pass**: 149 prior tests plus 40 generation/transport tests and 18 generation/API tests. A real localhost HTTP smoke passes **15/15 checks** using a local fake model with the actual audited corpus. A second smoke passes **14/14 checks** without any Gemini key, preserving manual drafting.
 
 Subsequent milestone (23 October): [the React user/admin interface is now implemented](FRONTEND_01_REACT.md), with 210 Python tests and 28 frontend tests. This guide's generation metrics remain the historical stage results; no live Gemini verification has been added.
 
-**No live Gemini request was made.** Model access, actual Google schema acceptance, live completion quality, latency and answer accuracy remain unverified until a key is configured and a bounded live check is authorized. Fake outputs are workflow fixtures, not model-quality measurements.
+**At the original 22 October milestone, no live Gemini request was made.** Its fake outputs were workflow fixtures, not model-quality measurements. The 27 October repair update above supersedes that stage's live-compatibility status; answer accuracy remains unmeasured.
 
 ## Explain it to a beginner
 
@@ -42,7 +46,7 @@ Question → persisted queue → claim current database plan
   → admin explicitly decides → public answer plus server-owned plain citations
 ```
 
-The 2,048-token cap uses the existing Jina tokenizer for consistent retrieval experiments; it is not an exact Gemini input-token count. Generation additionally has a 24,000-character serialized input cap, 4,096 output-token request cap, 128 KiB response-body check and 16,000-character rendered-answer limit. Requests have 5-second connect / 45-second read timeouts, redirects disabled and no automatic retries. These are simple bounds, not a production rate-limit or absolute wall-clock guarantee.
+The 2,048-token cap uses the existing Jina tokenizer for consistent retrieval experiments; it is not an exact Gemini input-token count. Generation additionally has a 24,000-character serialized input cap, 4,096 output-token request cap, 128 KiB response-body check and 16,000-character rendered-answer limit. Requests have 5-second connect / 120-second read timeouts, redirects disabled and no automatic retries. The longer read window is for asynchronous drafts, not a blocking browser request. These are simple bounds, not a production rate-limit or absolute wall-clock guarantee.
 
 ## What Gemini receives — and does not receive
 
@@ -133,7 +137,7 @@ GST_GENERATION=gemini
 GEMINI_ALLOW_FIRM_CONTENT=false
 ```
 
-Restart the backend after changing environment configuration. The adapter uses a fixed Google `v1beta` `generateContent` endpoint with JSON-schema output via `generationConfig.responseFormat`. It reuses `requests`; no additional model SDK was installed. The configurable default is documented by Google as [Gemini 3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite). The request follows the [structured-output REST documentation](https://ai.google.dev/gemini-api/docs/generate-content/structured-output). These references guided implementation; they do not replace a live compatibility test.
+Restart the backend after changing environment configuration. The adapter uses a fixed Google `v1beta` `generateContent` endpoint with JSON-schema output via `generationConfig.responseFormat`. It reuses `requests`; no additional model SDK was installed. The configurable default is [Gemini 3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite); an explicit `GEMINI_MODEL` overrides it. Gemini 3 requests use `thinkingConfig.thinkingLevel: LOW`. The wire schema omits `maxItems` to reduce constrained-decoding complexity; the full Pydantic schema and exact-quote validation still apply to every response. The request follows the [structured-output REST documentation](https://ai.google.dev/gemini-api/docs/generate-content/structured-output). These references guide implementation; they do not replace a live compatibility test. See the latest [live findings](BACKEND_08_GEMINI_LIVE_CHECK.md), including the separately tested 3.7 override and its timeout limitation.
 
 `GET /health` reports configuration only: `not_configured`, `disabled`, or `configured_not_live_verified`. It does not call Google, validate a key, prove model access or attest to live answer quality. An invalid key therefore becomes a private provider-failure result when a query is processed, not a startup connectivity guarantee.
 

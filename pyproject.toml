@@ -5,6 +5,8 @@ description = "Docling ingestion and controlled chunking experiments for GST doc
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "docling>=2,<3", "transformers>=4,<6",
+    # Direct dependencies ensure uv applies the explicit CPU-only sources below.
+    "torch>=2,<3", "torchvision>=0.20,<1",
     "numpy>=1.26,<3", "requests>=2.32,<3", "python-dotenv>=1,<2",
     "fastapi>=0.115,<1", "uvicorn>=0.30,<1", "PyJWT>=2.10,<3", "pwdlib[argon2]>=0.2,<1",
     "pypdf>=6,<8",
@@ -20,8 +22,19 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+gst_rag = ["rails/*.yml", "rails/*.co"]
+
 [project.scripts]
 gst-rag = "gst_rag.cli:main"
+
+[project.optional-dependencies]
+assurance = [
+    "langchain-community>=0.3.27,<0.4",
+    "langfuse>=3,<6",
+    "nemoguardrails>=0.24,<0.25",
+    "ragas>=0.4,<0.5",
+]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

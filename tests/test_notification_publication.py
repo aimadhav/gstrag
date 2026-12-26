@@ -146,6 +146,24 @@ class SourceReviewTests(Fixture):
         with self.assertRaisesRegex(StateError, "retrospective"):
             self.publisher.review(self.version, body, self.actor)
 
+    def test_retrospective_effect_requires_affirmative_source_wording(self):
+        def items_with_effective_clause(quote):
+            return {f"#/texts/{i}": {"source_ref": f"#/texts/{i}", "pages": [1], "text": text}
+                    for i, text in enumerate([*TEXTS[:2], quote, *TEXTS[3:]])}
+
+        for quote, accepted in [
+            ("This notification shall not take effect from 31st December, 2024.", False),
+            ("This notification shall come into effect from 31st December, 2024.", True),
+        ]:
+            body = copy.deepcopy(self.body) | {"effective_from": "2024-12-31", "retrospective_effect_confirmed": True}
+            body["anchors"]["effective_from"]["quote"] = quote
+            with patch("gst_rag.notification_publication.source_items", return_value=items_with_effective_clause(quote)):
+                if accepted:
+                    self.assertEqual(self.publisher.review(self.version, body, self.actor)["status"], "approved")
+                else:
+                    with self.assertRaisesRegex(StateError, "retrospective"):
+                        self.publisher.review(self.version, body, self.actor)
+
     def test_wrong_amendment_target_rejected(self):
         with self.assertRaisesRegex(StateError, "amendment_target"):
             self.publisher.review(self.version, self.body | {"amends": "central_tax:1/2017"}, self.actor)
@@ -159,6 +177,15 @@ class SourceReviewTests(Fixture):
         body["clauses"].append(copy.deepcopy(body["clauses"][0]))
         with self.assertRaisesRegex(StateError, "duplicate_clause"):
             self.publisher.review(self.version, body, self.actor)
+
+    def test_source_fragment_is_page_bound_and_review_only(self):
+        body = copy.deepcopy(self.body)
+        body["clauses"][0].update(source_refs=[], source_excerpts=[{"source_ref": "#/texts/4", "pages": [1],
+            "quote": "all conditions and exceptions"}], complete_clause_confirmed=False, fragment_review_only=True)
+        self.publisher.review(self.version, body, self.actor)
+        record, = self.publisher.detail(self.version, self.actor)["review"]["records"]
+        self.assertTrue(record["truncated_for_budget"])
+        self.assertIn("all conditions and exceptions", record["text"])
 
     def test_over_budget_complete_clause_rejected_not_truncated(self):
         class OverBudget:
@@ -305,6 +332,35 @@ class PublicationTests(Fixture):
             self.publisher.activate(publication["id"], self.base, self.actor, "pinecone", store_factory=self.remote_factory(session))
         self.assertEqual(self.active_path.read_bytes(), self.before)
 
+    def test_hybrid_publication_requires_remote_verification_and_retriever_match(self):
+        publication = self.prepared()
+        session = Session()
+        class Jina:
+            def encode(self, texts, task): return [VECTOR] * len(texts)
+        factory = self.remote_factory(session)
+        self.publisher.index(publication["id"], "hybrid", store_factory=factory, jina_factory=lambda root: Jina())
+        self.assertEqual({namespace: len(rows) for namespace, rows in session.rows.items()},
+                         {"icai_books": 1, "firm_books": 1, "notifications": 1})
+        with self.assertRaisesRegex(StateError, "publication_not_verified_for_current_retriever"):
+            self.publisher.activate(publication["id"], self.base, self.actor, "pinecone", store_factory=factory)
+        session.rows["notifications"].clear()
+        with self.assertRaisesRegex(StateError, "activation_verification_failed"):
+            self.publisher.activate(publication["id"], self.base, self.actor, "hybrid", store_factory=factory)
+        self.assertEqual(self.active_path.read_bytes(), self.before)
+        self.publisher.index(publication["id"], "hybrid", store_factory=factory, jina_factory=lambda root: Jina())
+        self.publisher.activate(publication["id"], self.base, self.actor, "hybrid", store_factory=factory)
+        self.assertEqual(len(Corpus(self.root).records), 3)
+
+    def test_local_hybrid_publication_verifies_embeddings_without_remote_store(self):
+        publication = self.prepared()
+        class Jina:
+            def encode(self, texts, task): return [VECTOR] * len(texts)
+        def no_remote(*args):
+            raise AssertionError("No hosted provider in hybrid_jina mode")
+        self.publisher.index(publication["id"], "hybrid_jina", store_factory=no_remote, jina_factory=lambda root: Jina())
+        self.publisher.activate(publication["id"], self.base, self.actor, "hybrid_jina", store_factory=no_remote)
+        self.assertEqual(len(Corpus(self.root).records), 3)
+
     def test_index_cli_dry_run_makes_no_provider_call(self):
         publication = self.prepared()
         with patch("gst_rag.notification_publication.app_jina", side_effect=AssertionError("no provider")), redirect_stdout(io.StringIO()) as output:
@@ -330,7 +386,7 @@ class PublicationTests(Fixture):
 
     def test_real_service_detects_activation_and_keeps_its_old_snapshot_coherent(self):
         settings = Settings(self.root, self.root / "state.db", "x" * 32, worker_enabled=False, generation="off")
-        with patch("transformers.AutoTokenizer.from_pretrained", return_value=WordTokenizer()):
+        with patch("gst_rag.service.load_budget_tokenizer", return_value=WordTokenizer()):
             old = RetrievalService(settings)
             self.assertTrue(old.is_current())
             publication = self.verified()

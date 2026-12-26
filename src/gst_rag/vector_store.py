@@ -4,18 +4,24 @@ No automatic creation, deletion, reindexing, or keyword fallback during a query.
 The caller supplies a CURRENT server-side plan, never client namespaces.
 """
 
+import logging
 import hashlib
 import json
 import math
 import os
 import re
+import sqlite3
+import time
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
 
 from .benchmark import Jina, allowed
-from .ingestion import read_json, write_json
+from .request_timing import timed_http, timed
+
+log = logging.getLogger(__name__)
 
 API_VERSION = "2025-10"
 DIMENSION = 1024
@@ -34,13 +40,78 @@ def digest(value):
 
 
 def app_jina(root):
-    """Seed app-owned cache, leaving frozen experiment caches untouched."""
-    directory = Path(root) / "data/app/cache"
-    destination = directory / "jina_cache.json"
-    if not destination.exists():
-        old = Path(root) / "data/processed/notification_experiment_v01/jina_cache.json"
-        write_json(destination, read_json(old) if old.exists() else {})
-    return Jina(directory)
+    return _AppJina(Path(root) / "data")
+
+
+class _AppJina(Jina):
+    """Read the legacy seed once. Only new app embeddings go to SQLite."""
+
+    def __init__(self, data):
+        directory = data / "app/cache"
+        seed = directory if (directory / "jina_cache.json").exists() else data / "processed/notification_experiment_v01"
+        super().__init__(seed)
+        directory.mkdir(parents=True, exist_ok=True)
+        self.db_path = directory / "jina_cache.sqlite3"
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS embeddings (key TEXT PRIMARY KEY, vector TEXT NOT NULL)")
+
+    def encode(self, texts, task):
+        from .privacy import redact_sensitive
+
+        # Match the historical JSON key exactly, including whitespace and Unicode.
+        texts = [redact_sensitive(text) for text in texts]
+        keys = [hashlib.sha256(json.dumps([self.model, task, text], ensure_ascii=False).encode()).hexdigest()
+                for text in texts]
+        missing = {key: text for key, text in zip(keys, texts) if key not in self.cache}
+        if missing:
+            with closing(sqlite3.connect(self.db_path)) as db:
+                for key in list(missing):
+                    row = db.execute("SELECT vector FROM embeddings WHERE key = ?", (key,)).fetchone()
+                    if row:
+                        self.cache[key] = json.loads(row[0])
+                        del missing[key]
+                pending = list(missing)
+                for start in range(0, len(pending), 16):
+                    batch = pending[start:start + 16]
+                    vectors = self._embed([missing[key] for key in batch], task)
+                    self._normalized(vectors)  # Reject invalid responses before persisting them.
+                    with db:
+                        db.executemany("INSERT OR IGNORE INTO embeddings VALUES (?, ?)",
+                                       [(key, json.dumps(vector)) for key, vector in zip(batch, vectors)])
+                    self.cache.update(zip(batch, vectors))
+
+        return self._normalized([self.cache[key] for key in keys])
+
+    @staticmethod
+    def _normalized(vectors):
+        import numpy as np
+
+        array = np.array(vectors, dtype="float32")
+        if not vectors:
+            return array
+        if array.ndim != 2 or not array.size:
+            raise ValueError("Invalid embedding shape")
+        norms = np.linalg.norm(array, axis=1, keepdims=True)
+        if not np.isfinite(array).all() or (norms == 0).any():
+            raise ValueError("Invalid or zero embedding vector")
+        return array / norms
+
+    def _embed(self, inputs, task):
+        started = time.perf_counter()
+        response = timed_http('http.jina.embed', requests.post, "https://api.jina.ai/v1/embeddings", timeout=120,
+            headers={"Authorization": f"Bearer {self.key}"},
+            json={"model": self.model, "task": task, "normalized": True, "embedding_type": "float",
+                  "truncate": False, "input": inputs})
+        self.api_seconds += time.perf_counter() - started
+        self.requests += 1
+        if not response.ok:
+            raise RuntimeError(f"Jina request returned HTTP {response.status_code}; inspect account/model availability. Response body omitted.")
+        payload = response.json()
+        rows = sorted(payload["data"], key=lambda row: row["index"])
+        if [row["index"] for row in rows] != list(range(len(inputs))):
+            raise ValueError("Unexpected embedding response indices")
+        self.tokens += payload.get("usage", {}).get("total_tokens", 0)
+        return [row["embedding"] for row in rows]
 
 
 class Snapshot:
@@ -49,6 +120,7 @@ class Snapshot:
                                  "passage_task": "retrieval.passage", "schema": "gst-vectors-v1"})
         self.records = bundle["records"]
         self.by_id = {}
+        self.namespaces = set()
         chunks = set()
         for record in self.records:
             if record["chunk_id"] in chunks or record["source_type"] not in NAMESPACES:
@@ -57,6 +129,7 @@ class Snapshot:
             expected_plan = "pro" if record["source_type"] == "firm_book" else "plus"
             if record["plan_required"] != expected_plan:
                 raise ValueError("Source plan mismatch")
+            self.namespaces.add(NAMESPACES[record["source_type"]])
             self.by_id[self.vector_id(record)] = record
 
     def vector_id(self, record):
@@ -86,13 +159,35 @@ class PineconeStore:
         base = self.host if data else "https://api.pinecone.io"
         if not base:
             raise ValueError("Connect to an existing ready index first")
-        self.requests += 1
-        try:
-            response = self.session.request(method, base + path, params=params, json=body, timeout=(5, 30),
-                allow_redirects=False, headers={"Api-Key": self.key, "X-Pinecone-Api-Version": API_VERSION,
-                                                "Content-Type": "application/json"})
-        except requests.RequestException:
-            raise RuntimeError("Pinecone transport unavailable; details omitted") from None
+        # Retry only idempotent reads. Index creation and writes remain single-shot.
+        read = method == "GET" or (method == "POST" and path == "/query")
+        operation = "describe" if path.startswith("/indexes/") else path.strip("/")
+        for attempt in range(1, 4):
+            self.requests += 1
+            started = time.monotonic()
+            try:
+                response = timed_http('http.pinecone.' + operation, self.session.request, method, base + path, params=params, json=body, timeout=(5, 30),
+                    allow_redirects=False, headers={"Api-Key": self.key, "X-Pinecone-Api-Version": API_VERSION,
+                                                   "Content-Type": "application/json"})
+            except requests.RequestException as exc:
+                transient = isinstance(exc, (requests.Timeout, requests.ConnectionError)) and not isinstance(
+                    exc, requests.exceptions.SSLError)
+                status = type(exc).__name__
+                response = None
+            else:
+                status = response.status_code
+                transient = status in {408, 500, 502, 503, 504}
+                if response.ok and status < 300:
+                    break
+            retry = read and transient and attempt < 3
+            log.warning("pinecone_request operation=%s attempt=%d status=%s elapsed_ms=%d retry=%s",
+                        operation, attempt, status, (time.monotonic()-started)*1000, retry)
+            if not retry:
+                if response is None:
+                    raise RuntimeError("Pinecone transport unavailable; details omitted") from None
+                break
+            with timed('pinecone.retry_backoff'):
+                time.sleep(0.5 * 2 ** (attempt - 1))
         if missing_ok and response.status_code == 404:
             return None
         if not response.ok or 300 <= response.status_code < 400:
@@ -166,11 +261,15 @@ class PineconeStore:
         vector = self.vector(query_vector)
         found, seen = [], set()
         for namespace in namespaces:
-            result = self.request("POST", "/query", {"namespace": namespace, "vector": vector, "topK": top_k,
-                "includeValues": False, "includeMetadata": True,
-                "filter": {"corpus_id": {"$eq": self.snapshot.corpus_id}, "embedding_model": {"$eq": Jina.model}}}, data=True)
+            with timed('pinecone.namespace.' + namespace):
+                result = self.request("POST", "/query", {"namespace": namespace, "vector": vector, "topK": top_k,
+                    "includeValues": False, "includeMetadata": True,
+                    "filter": {"corpus_id": {"$eq": self.snapshot.corpus_id}, "embedding_model": {"$eq": Jina.model}}}, data=True)
             if result.get("namespace", namespace) != namespace:
                 raise ValueError("Unexpected response namespace")
+            if namespace in self.snapshot.namespaces and not result.get("matches"):
+                log.error("pinecone_empty_result namespace=%s corpus=%s", namespace, self.snapshot.corpus_id[:12])
+                raise ValueError("No matches for expected namespace in active snapshot")
             for match in result.get("matches", []):
                 record = self.snapshot.by_id.get(match.get("id"))
                 if (record is None or not allowed(record, plan) or NAMESPACES[record["source_type"]] != namespace

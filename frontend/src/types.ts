@@ -16,7 +16,10 @@ export interface Evidence extends Citation {
 export interface Packet {
   citations?: Evidence[]; review_reasons?: string[]; generation?: string;
   current_law_verified?: boolean;
+  notification_context?: { strategy: string; considered_keys: string[]; selected_keys: string[]; omitted_keys: string[]; scope_verified: boolean };
   generation_details?: { citation_ids?: string[] };
+  timings?: Record<string, number>; reranking?: { status: string; model?: string }; conversation_context?: { role: string; text: string }[];
+  guardrails?: { input?: { status: string; engine?: string }; output?: { status: string; engine?: string } };
   generated_answer?: { clarification_question?: string; status?: string };
 }
 export interface AdminQuery {
@@ -24,14 +27,16 @@ export interface AdminQuery {
   parent_query_id: string | null; as_of: string | null; topic_ids: string[];
   status: string; revision: number; plan_at_retrieval: Plan | null;
   draft_text: string | null; packet: Packet | null; expires_at: string;
+  username?: string | null; answer?: string | null; message?: string | null; approval_kind?: string | null; released_citation_ids?: string[];
 }
 export interface Source { document_id: string; name: string; source_type: SourceType; page_count: number; pdf_url: string; archived?: boolean; replaced_by?: string | null }
-export interface Question { question: string; as_of: string; topic_ids: string[]; parent_query_id?: string }
+export interface Question { question: string; as_of?: string | null; topic_ids?: string[]; parent_query_id?: string }
 export interface Decision {
   revision: number; action: 'approve' | 'edit_and_approve' | 'refuse' | 'request_clarification';
   text?: string; citation_ids: string[];
 }
 export interface Health { status: string; retriever: string; generation: string; notification_sync?: string }
+export interface PublishedNotification { key: string; title: string; issued_on: string; effective_from: string }
 export interface IncomingSource {
   id: string; identity: string; status: string; sha256: string; stage_sha256: string | null;
   error: string | null; revision: number; review_status: 'approved' | 'rejected' | null;
@@ -45,6 +50,7 @@ export interface ReviewedClause {
 export interface SourceReview {
   revision: number; stage_sha256: string; issued_on: string; effective_from: string; amends: string | null;
   source_checked: true;
+  retrospective_effect_confirmed?: boolean;
   anchors: { identity: SourceAnchor; issued_on: SourceAnchor; effective_from: SourceAnchor; amends: SourceAnchor | null };
   clauses: ReviewedClause[];
 }
@@ -71,7 +77,7 @@ export interface SyncJob {
 export interface SyncStatus { enabled: boolean; worker_ready: boolean; max_pages: number; max_documents: number; since_year: number; jobs: SyncJob[] }
 export interface UploadSpec {
   title: string; source_type: SourceType; replaces_document_id: string | null;
-  series?: 'central_tax' | 'central_tax_rate'; number?: number; year?: number;
+  series?: 'central_tax' | 'central_tax_rate' | 'integrated_tax_rate' | 'union_territory_tax_rate'; number?: number; year?: number;
 }
 export interface UploadedSource {
   id: string; title: string; source_type: SourceType; sha256: string; stage_sha256: string | null;
@@ -91,9 +97,10 @@ export interface Client {
   logout(): void;
   me(): Promise<User>;
   health(): Promise<Health>;
+  notifications(): Promise<PublishedNotification[]>;
   queries(): Promise<Query[]>;
   submit(data: Question): Promise<Query>;
-  reviews(): Promise<AdminQuery[]>;
+  reviews(scope?: 'pending' | 'all'): Promise<AdminQuery[]>;
   review(id: string): Promise<AdminQuery>;
   saveDraft(id: string, revision: number, text: string): Promise<AdminQuery>;
   decide(id: string, data: Decision): Promise<Query>;

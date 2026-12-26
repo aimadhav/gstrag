@@ -1,0 +1,131 @@
+/* Working-screen type system. The approved landing page and shared brand/nav stay unchanged. */
+.application:not(.research-landing) .main-shell,
+.application:not(.research-landing) .modal {
+  --workspace-font: 'Manrope Variable', 'Segoe UI', sans-serif;
+  --workspace-ink: #142942;
+  --workspace-body: #3e526d;
+  --workspace-muted: #63758d;
+  font-family: var(--workspace-font);
+  color: var(--workspace-body);
+  font-kerning: normal;
+}
+.application:not(.research-landing) .main-shell :is(h1,h2,h3,label,button,input,select,textarea),
+.application:not(.research-landing) .modal :is(h2,h3,label,button,input,select,textarea) {
+  font-family: var(--workspace-font);
+}
+.application:not(.research-landing) .page-heading h1 {
+  color: var(--workspace-ink);
+  font-size: clamp(30px,3.1vw,42px);
+  font-weight: 750;
+  line-height: 1.15;
+  letter-spacing: -.045em;
+  margin-bottom: 14px;
+}
+.application:not(.research-landing) .page-heading>.eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: #3265a9;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: .14em;
+}
+.application:not(.research-landing) .page-heading>.eyebrow::before {
+  content: '';
+  width: 20px;
+  height: 2px;
+  background: #3265a9;
+  flex-shrink: 0;
+}
+.application:not(.research-landing) .page-heading>p {
+  font-family: var(--workspace-font);
+  font-size: 14px;
+  color: var(--workspace-muted);
+  line-height: 1.8;
+  max-width: 72ch;
+}
+.application:not(.research-landing) .full-content :is(h2,h3) {
+  color: var(--workspace-ink);
+  font-weight: 700;
+  letter-spacing: -.025em;
+  line-height: 1.35;
+}
+.application:not(.research-landing) .full-content p {
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--workspace-body);
+}
+.application:not(.research-landing) .full-content :is(label,.small,.text-button) { font-size: 12px; }
+.application:not(.research-landing) .full-content :is(input,select,textarea,.button) { font-size: 13px; }
+.application:not(.research-landing) .full-content label { color: #425b7b; font-weight: 650; line-height: 1.6; }
+.application:not(.research-landing) .full-content :is(input,select,textarea) { color: #293f5e; }
+.application:not(.research-landing) .full-content .muted { color: var(--workspace-muted); }
+.application:not(.research-landing) .full-content .button { font-weight: 700; letter-spacing: -.01em; }
+.application:not(.research-landing) .breadcrumb { font-size: 12px; color: #6a7d95; }
+.application:not(.research-landing) .breadcrumb strong { color: #334d70; font-weight: 700; }
+
+/* Conversation: stronger section headings and genuinely readable answer text. */
+.conversation-view .conversation-title { font-size: 15px; font-weight: 750; color: #243b5b; letter-spacing: -.025em; }
+.conversation-view .question-bubble p { font-size: 14px; font-weight: 550; color: #2d4a70; }
+.conversation-view .question-bubble time { font-size: 10px; font-weight: 500; color: #627b9b; }
+.conversation-view .answer-identity { font-size: 11px; font-weight: 700; color: #536e90; }
+.conversation-view .answer-text h3 { font-size: 16px; font-weight: 750; letter-spacing: -.025em; color: #19375b; }
+.conversation-view .answer-text p { font-size: 14.5px; line-height: 1.85; letter-spacing: -.01em; color: #344b68; }
+.conversation-view .pending-body h3 { font: 750 21px/1.35 var(--workspace-font); letter-spacing: -.035em; color: #213e63; }
+.conversation-view .pending-body p { font-size: 14px; color: #4a6281; }
+.conversation-view .pending-body .small { font-size: 12px; }
+.conversation-view .answer-sources h3 { font-size: 13px; font-weight: 750; color: #294665; }
+.conversation-view .source-reference strong { font-size: 12px; font-weight: 700; color: #2c4b70; }
+.conversation-view .source-reference>span:last-child { font-size: 11px; color: #607796; }
+.conversation-view .followup-ideas h2 { font-size: 12px; font-weight: 750; color: #3c5a80; }
+.conversation-view .followup-ideas button { font-size: 11px; font-weight: 600; color: #3e5e86; }
+.conversation-view .composer textarea { font-size: 14px; letter-spacing: -.01em; }
+.conversation-view .composer-review-label { font-size: 10px; font-weight: 650; }
+.conversation-view .composer-caption { color: #6b7d93; font-size: 9px; }
+.conversation-view .state-badge { font-size: 10px; font-weight: 700; }
+
+/* Lists and operational pages: less faint metadata, clearer names and numeric hierarchy. */
+.application:not(.research-landing) .history-list { gap: 10px; border-top: 0; }
+.application:not(.research-landing) .history-item { border: 1px solid #dfe6f0; padding: 20px; box-shadow: 0 3px 12px #153b6204; }
+.application:not(.research-landing) .history-copy strong { color: #223d61; font-size: 15px; font-weight: 700; line-height: 1.6; }
+.application:not(.research-landing) .history-copy>span { font-size: 12px; color: #647b99; }
+.application:not(.research-landing) .notification-catalog h2 { font-size: 18px; font-weight: 750; letter-spacing: -.025em; }
+.application:not(.research-landing) .notification-catalog .eyebrow { font-size: 9px; font-weight: 700; color: #4771a5; }
+.application:not(.research-landing) .notification-total { font-size: 12px; font-weight: 600; color: #637a98; }
+.application:not(.research-landing) .library-copy h3 { font-size: 20px; }
+.application:not(.research-landing) .panel>h2 { font-size: 22px; }
+.application:not(.research-landing) .review-question h2 { font-size: clamp(22px,2.1vw,29px); font-weight: 750; }
+.application:not(.research-landing) .review-list h2 { font-size: 13px; }
+.application:not(.research-landing) .review-list-item strong { font-size: 13px; font-weight: 700; color: #2d496d; }
+.application:not(.research-landing) .review-list-item>.small { font-size: 10px; color: #637b9b; }
+.application:not(.research-landing) .evidence-card summary strong { font-size: 13px; font-weight: 700; color: #345578; }
+.application:not(.research-landing) .evidence-card summary .small { color: #677f9e; font-size: 11px; }
+.application:not(.research-landing) .review-risk strong { color: #85612c; font-size: 13px; }
+.application:not(.research-landing) .review-risk p { color: #7e6944; }
+.application:not(.research-landing) .flag { font-size: 10px; color: #526d8e; font-weight: 600; }
+.application:not(.research-landing) .ops-metrics strong { font-family: var(--workspace-font); font-size: 44px; font-weight: 750; letter-spacing: -.055em; color: #214c83; font-variant-numeric: tabular-nums; }
+.application:not(.research-landing) .ops-metrics>button>span { font-size: 11px; font-weight: 750; letter-spacing: .045em; color: #526e91; }
+.application:not(.research-landing) .ops-metrics small { font-size: 12px; color: #627c9e; }
+.application:not(.research-landing) .ops-steps h3 { font-size: 17px; }
+.application:not(.research-landing) .ops-steps p { color: #546d8e; }
+.application:not(.research-landing) .ops-source-list strong { font-size: 13px; font-weight: 700; color: #2c496f; }
+.application:not(.research-landing) .ops-source-list small { font-size: 11px; color: #6a7e99; }
+.application:not(.research-landing) .ops-status { font-size: 11px; font-weight: 700; }
+.application:not(.research-landing) .upload-history-row strong { font-size: 13px; font-weight: 700; color: #2c496f; }
+.application:not(.research-landing) .upload-history-row small { font-size: 11px; color: #627b9b; }
+.application:not(.research-landing) .import-counts dd { font-family: var(--workspace-font); font-weight: 750; font-variant-numeric: tabular-nums; }
+.application:not(.research-landing) .modal-heading h2 { font-size: 24px; font-weight: 750; letter-spacing: -.035em; }
+.application:not(.research-landing) .modal-body p { font-size: 14px; color: #4d6380; }
+
+@media(max-width:600px) {
+  .application:not(.research-landing) .page-heading h1 { font-size: 29px; }
+  .application:not(.research-landing) .page-heading>p { font-size: 13px; }
+  .application:not(.research-landing) .history-item { padding: 17px; }
+  .application:not(.research-landing) .history-copy strong { font-size: 14px; }
+  .application:not(.research-landing) .notification-catalog h2 { font-size: 16px; }
+  .application:not(.research-landing) .ops-metrics strong { font-size: 36px; }
+  .conversation-view .conversation-title { font-size: 13px; }
+  .conversation-view .answer-text p { font-size: 14px; }
+  .conversation-view .answer-text h3 { font-size: 15px; }
+  .conversation-view .pending-body h3 { font-size: 19px; }
+}

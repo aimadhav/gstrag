@@ -70,6 +70,8 @@ function AnchorFields({ name, value, items, onChange }: { name: AnchorKey; value
 function SourceReviewForm({ client, source, onDone, onDirtyChange }: { client: Client; source: SourceDetail; onDone: () => Promise<void>; onDirtyChange: (dirty: boolean) => void }) {
   const saved = source.review?.payload;
   const [issued, setIssued] = useState(saved?.issued_on || ''); const [effective, setEffective] = useState(saved?.effective_from || '');
+  const [retrospectiveConfirmed, setRetrospectiveConfirmed] = useState(false);
+  const retrospective = Boolean(issued && effective && effective < issued);
   const [amending, setAmending] = useState(Boolean(saved?.amends)); const [amends, setAmends] = useState(saved?.amends || '');
   const [anchors, setAnchors] = useState<SourceReview['anchors']>(saved?.anchors || { identity: blankAnchor(), issued_on: blankAnchor(), effective_from: blankAnchor(), amends: null });
   const [clauses, setClauses] = useState<ClauseDraft[]>(saved?.clauses.map((c) => ({ ...c, complete_clause_confirmed: false })) || [newClause(1)]);
@@ -84,23 +86,24 @@ function SourceReviewForm({ client, source, onDone, onDirtyChange }: { client: C
       if (confirmation === 'reject') await client.rejectSource(source.version_id, source.revision, source.stage_sha256, reason);
       else await client.approveSource(source.version_id, { revision: source.revision, stage_sha256: source.stage_sha256,
         issued_on: issued, effective_from: effective, amends: amending ? amends : null, source_checked: true,
+        ...(retrospective ? { retrospective_effect_confirmed: retrospectiveConfirmed } : {}),
         anchors: { ...anchors, amends: amending ? anchors.amends : null },
         clauses: clauses.map((c) => ({ ...c, provisions: c.provisions.map((p) => p.trim()).filter(Boolean), complete_clause_confirmed: true })) });
       setDirty(false); onDirtyChange(false); setConfirmation(null); await onDone();
     } catch (e) { setError(errorMessage(e)); setConfirmation(null); } finally { setBusy(false); }
   }
-  const attestations = checked && clauses.every((c) => c.complete_clause_confirmed && c.source_refs.length && c.provisions.some((p) => p.trim()));
+  const attestations = checked && (!retrospective || retrospectiveConfirmed) && clauses.every((c) => c.complete_clause_confirmed && c.source_refs.length && c.provisions.some((p) => p.trim()));
   return <div className="source-review-form"><div className="ops-section-title"><FileCheck2 size={20} /><h3>Source decision</h3><span className="ops-private">ADMIN ONLY</span></div>
     <p className="small muted">No dates, amendment target or clause completeness are inferred. Recheck all evidence before approving.</p>
     {source.review && <div className="info-notice">Previous decision: {source.review.decision} · Revision {source.revision}{source.review.reason && <span> · {source.review.reason}</span>}</div>}
     <ErrorNotice error={error} />
     <form className="stack" onSubmit={(e) => { e.preventDefault(); if (attestations) setConfirmation('approve'); }}>
-      <fieldset disabled={busy} className="ops-form-fields"><div className="ops-date-grid"><label>Issue date<input type="date" required value={issued} onInput={(e) => edit(() => setIssued(e.currentTarget.value))} onChange={(e) => edit(() => setIssued(e.target.value))} /></label>
-        <label>Effective date<input type="date" required min={issued || undefined} value={effective} onInput={(e) => edit(() => setEffective(e.currentTarget.value))} onChange={(e) => edit(() => setEffective(e.target.value))} /></label></div>
-        <p className="small muted">This form supports a single prospective effective date. Retrospective or complex provisions need a separate policy.</p>
+      <fieldset disabled={busy} className="ops-form-fields"><div className="ops-date-grid"><label>Issue date<input type="date" required value={issued} onChange={(e) => edit(() => { setIssued(e.target.value); setRetrospectiveConfirmed(false); })} /></label>
+        <label>Effective date<input type="date" required value={effective} onChange={(e) => edit(() => { setEffective(e.target.value); setRetrospectiveConfirmed(false); })} /></label></div>
+        {retrospective && <label className="check-label"><input type="checkbox" checked={retrospectiveConfirmed} onChange={(e) => edit(() => setRetrospectiveConfirmed(e.target.checked))} />The notification expressly states this earlier effective date.</label>}
         {(['identity', 'issued_on', 'effective_from'] as AnchorKey[]).map((key) => <AnchorFields key={key} name={key} value={anchors[key]!} items={source.items} onChange={(value) => edit(() => setAnchors({ ...anchors, [key]: value }))} />)}
         <label className="check-label"><input type="checkbox" checked={amending} onChange={(e) => edit(() => setAmending(e.target.checked))} />This notification amends an earlier notification</label>
-        {amending && <><label>Amendment target<input required value={amends} pattern="central_tax(_rate)?:[1-9][0-9]{0,2}/[0-9]{4}" placeholder="central_tax_rate:1/2017" onChange={(e) => edit(() => setAmends(e.target.value))} /></label><AnchorFields name="amends" value={anchors.amends || blankAnchor()} items={source.items} onChange={(value) => edit(() => setAnchors({ ...anchors, amends: value }))} /></>}
+        {amending && <><label>Amendment target<input required value={amends} pattern="(central_tax(_rate)?|integrated_tax_rate|union_territory_tax_rate):[1-9][0-9]{0,2}/[0-9]{4}" placeholder="central_tax_rate:1/2017" onChange={(e) => edit(() => setAmends(e.target.value))} /></label><AnchorFields name="amends" value={anchors.amends || blankAnchor()} items={source.items} onChange={(value) => edit(() => setAnchors({ ...anchors, amends: value }))} /></>}
         <div className="ops-section-title"><h3>Complete operative clauses</h3><span className="small muted">{clauses.length}/20</span></div>
         <p className="small muted">Select full source items, including conditions and exceptions. The backend checks provenance and the 512-token limit; it does not prove legal completeness.</p>
         {clauses.map((clause, index) => <fieldset className="clause-fields" key={index}><legend>Clause {index + 1}</legend>

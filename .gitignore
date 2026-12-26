@@ -26,3 +26,4 @@ coverage/
 .vitest/
 *.tsbuildinfo
 .sites-runtime/
+.vercel/

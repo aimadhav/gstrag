@@ -1,0 +1,16 @@
+# Explicitly exclude private local state from CLI uploads, independently of Git.
+.git
+.env
+.env.*
+.venv
+.archive
+data
+output
+tmp
+**/node_modules
+**/__pycache__
+**/*.pyc
+**/*.pdf
+**/*.docx
+frontend/dist
+.sites-runtime

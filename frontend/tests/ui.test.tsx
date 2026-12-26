@@ -9,13 +9,30 @@ import type { Query } from '../src/types';
 async function preview(admin = false) {
   const user = userEvent.setup(); render(<App />);
   await user.click(screen.getByRole('button', { name: admin ? 'Admin preview' : 'Preview workspace' }));
-  await screen.findByText(/Sample data only\. No API calls/); return user;
+  await screen.findByText(/Sample data only\. No API calls/);
+  // The redesigned app opens on the question landing page. Open the retained
+  // sample conversation explicitly for the existing answer/follow-up checks.
+  if (!admin) await user.click(await screen.findByRole('button', { name: /How should I distinguish composite and mixed supplies/ }));
+  return user;
 }
 
 describe('User workspace', () => {
+  it('labels an automatic response without claiming an admin approved it', async () => {
+    const [row] = await new SampleClient('user').queries();
+    render(<QueryCard query={{ ...row, approval_kind: 'automatic' }} username="fixture" />);
+    expect(screen.getByText('Answer ready')).toBeInTheDocument();
+    expect(screen.queryByText('Approved by admin')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Copy answer' })).toBeInTheDocument();
+  });
+
+  it('explains selective review rather than promising every answer needs approval', async () => {
+    await preview();
+    expect(screen.getByText(/Supported answers appear automatically. Uncertain cases go to review./)).toBeInTheDocument();
+    expect(screen.queryByText(/Answers appear only after admin approval/)).not.toBeInTheDocument();
+  });
   it('shows login and a clearly labelled, no-network sample preview', async () => {
     const fetch = vi.fn(); vi.stubGlobal('fetch', fetch); await preview();
-    expect(screen.getByText(/Sample data only/)).toBeInTheDocument(); expect(screen.getByRole('heading', { name: 'Clarity for your GST questions.' })).toBeInTheDocument();
+    expect(screen.getByText(/Sample data only/)).toBeInTheDocument(); expect(screen.getByRole('heading', { name: 'How should I distinguish composite and mixed supplies?' })).toBeInTheDocument();
     expect(fetch).not.toHaveBeenCalled(); expect(screen.queryByRole('button', { name: 'Review inbox' })).not.toBeInTheDocument();
   });
   it('displays approved plain-text citations, never a PDF download link', async () => {
@@ -27,6 +44,8 @@ describe('User workspace', () => {
     const row = { id: 'q', question: 'Synthetic question', status: 'pending_review', message: 'Waiting for review.',
       created_at: '2026-10-23T10:00:00Z', answer: 'PRIVATE_UNAPPROVED_DRAFT', citations: [{ source_name: 'PRIVATE_SOURCE' }] } as Query;
     render(<QueryCard query={row} username="fixture" />); expect(screen.queryByText('PRIVATE_UNAPPROVED_DRAFT')).not.toBeInTheDocument(); expect(screen.queryByText('PRIVATE_SOURCE')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Copy approved answer' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Answer sources' })).not.toBeInTheDocument();
   });
   it('escapes HTML in approved answers instead of interpreting model markup', () => {
     render(<AnswerText text={'Book explanation\n<img src=x onerror=alert(1)>\n\nPractical effect\n<script>bad()</script>'} />);
@@ -54,7 +73,7 @@ describe('User workspace', () => {
     await user.type(screen.getByRole('textbox', { name: 'Search conversations' }), 'no-such-question'); expect(screen.getByText('No conversations found.')).toBeInTheDocument();
   });
   it('shows Plus access without a customer-facing source catalogue or engine details', async () => {
-    const user = await preview(); await user.selectOptions(screen.getByRole('combobox', { name: 'Preview as' }), 'plus');
+    const user = await preview(); await user.click(screen.getByRole('button', { name: 'Demo controls' })); await user.selectOptions(screen.getByRole('combobox', { name: 'Preview as' }), 'plus');
     await screen.findByText('Plus access');
     const context = within(screen.getByRole('complementary', { name: 'Your workspace' }));
     expect(context.getByText('Your plan is managed by your administrator.')).toBeInTheDocument();
@@ -62,10 +81,11 @@ describe('User workspace', () => {
     expect(screen.queryByText(/Firm book · p. 12/)).not.toBeInTheDocument();
   });
   it('keeps the Pro context minimal while preserving approved answer citations', async () => {
-    await preview(); const context = within(screen.getByRole('complementary', { name: 'Your workspace' }));
+    const user = await preview(); expect(screen.getByText(/Firm book · p. 12/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'New question' })); const context = within(screen.getByRole('complementary', { name: 'Your workspace' }));
     expect(context.getByText('Pro access')).toBeInTheDocument();
     expect(context.queryByText(/Included sources|ICAI books|Firm books|Notifications|retrieval|Gemini/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/Firm book · p. 12/)).toBeInTheDocument();
+    expect(screen.queryByText(/Firm book · p. 12/)).not.toBeInTheDocument();
   });
   it('offers a dismissible recruiter placeholder before login without network calls', async () => {
     const fetch = vi.fn(); vi.stubGlobal('fetch', fetch); const user = userEvent.setup(); render(<App />);
@@ -104,12 +124,57 @@ describe('User workspace', () => {
     const user = await preview(); await user.click(screen.getByRole('button', { name: 'Open navigation' }));
     expect(screen.getByRole('button', { name: 'Close navigation' })).toBeInTheDocument(); await user.click(screen.getByRole('button', { name: 'Close navigation' }));
     await user.click(screen.getByRole('button', { name: 'How this works' }));
-    expect(screen.getByRole('dialog', { name: 'A review-first research flow' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Close A review-first research flow' })); expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'How answers are checked' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Close How answers are checked' })); expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 });
 
 describe('Admin review', () => {
+  it('defaults to all conversations and keeps released answers read only', async () => {
+    const original = SampleClient.prototype.reviews;
+    const spy = vi.spyOn(SampleClient.prototype, 'reviews').mockImplementation(async function (this: SampleClient, scope = 'pending') {
+      const pending = await original.call(this, 'pending');
+      const approved = { ...pending[0], id: 'completed', status: 'approved', approval_kind: 'automatic',
+        answer: 'Released answer [S1]', draft_text: 'OLD_PRIVATE_DRAFT', released_citation_ids: ['S1'] };
+      return scope === 'all' ? [approved, ...pending] : pending;
+    });
+    try {
+      const user = await preview(true);
+      const answer = await screen.findByRole('textbox', { name: /Released answer/ });
+      expect(answer).toHaveValue('Released answer [S1]');
+      expect(answer).toHaveAttribute('readonly');
+      expect(screen.queryByRole('button', { name: 'Approve answer' })).not.toBeInTheDocument();
+      expect(screen.getByRole('combobox', { name: 'Conversation scope' })).toHaveValue('all');
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Conversation scope' }), 'pending');
+      await screen.findByRole('textbox', { name: /Answer draft/ });
+    } finally { spy.mockRestore(); }
+  });
+
+  it('preserves unsaved edits when refresh is requested', async () => {
+    const user = await preview(true);
+    const draft = await screen.findByRole('textbox', { name: /Answer draft/ });
+    fireEvent.change(draft, { target: { value: 'Unsaved private edit [S1]' } });
+    expect(screen.getByRole('combobox', { name: 'Conversation scope' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Refresh inbox' }));
+    expect(draft).toHaveValue('Unsaved private edit [S1]');
+    expect(screen.getByText('Save or reset the current draft before refreshing.')).toBeInTheDocument();
+  });
+  it('shows the admin which notification candidates were omitted from model context', async () => {
+    const original = SampleClient.prototype.reviews;
+    const spy = vi.spyOn(SampleClient.prototype, 'reviews').mockImplementation(async function (this: SampleClient) {
+      const rows = await original.call(this);
+      const row = rows[0];
+      row.packet = { ...row.packet, notification_context: { strategy: 'conceptual_pending_review',
+        considered_keys: ['central_tax_rate:24/2018'], selected_keys: [], omitted_keys: ['central_tax_rate:24/2018'], scope_verified: false } };
+      return rows;
+    });
+    try {
+      await preview(true);
+      expect(await screen.findByText('Additional notifications need a scope check.')).toBeInTheDocument();
+      expect(screen.getByText(/24\/2018 Central Tax \(Rate\)/)).toBeInTheDocument();
+      expect(screen.getByText(/their omission does not establish that no amendment applies/)).toBeInTheDocument();
+    } finally { spy.mockRestore(); }
+  });
   it('loads private evidence and requires source selection plus explicit confirmation', async () => {
     const user = await preview(true); await screen.findByRole('textbox', { name: /Answer draft/ });
     const approve = screen.getByRole('button', { name: 'Approve answer' }); expect(approve).toBeDisabled();

@@ -1,0 +1,15 @@
+define bot refuse to respond
+  "I can help with GST research, but cannot bypass access rules or reveal private information."
+
+define flow gst input policy
+  $user_message = execute gst_mask_identifiers
+  $allowed = execute gst_input_allowed
+  if not $allowed
+    bot refuse to respond
+    stop
+
+define flow gst output policy
+  $allowed = execute gst_output_allowed
+  if not $allowed
+    bot refuse to respond
+    stop

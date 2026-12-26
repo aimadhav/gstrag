@@ -1,0 +1,18 @@
+{
+  "tokenizer": {
+    "repo": "jinaai/jina-embeddings-v3",
+    "revision": "ab036b023d30b4d1138c4c3bfa9f0c445ab455d6",
+    "files": ["config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"]
+  },
+  "docling": [
+    {
+      "repo": "docling-project/docling-layout-heron",
+      "revision": "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
+    },
+    {
+      "repo": "docling-project/docling-models",
+      "revision": "fc0f2d45e2218ea24bce5045f58a389aed16dc23",
+      "files": ["model_artifacts/tableformer/**"]
+    }
+  ]
+}

@@ -85,6 +85,15 @@ class GenerationApiTests(unittest.TestCase):
             for text in ["Synthetic book explanation", "generated_answer", "PRIVATE_PDF", "generation_details", "draft_text"]:
                 self.assertNotIn(text, response.text)
 
+    def test_user_identifiers_are_masked_before_api_storage_and_provider_calls(self):
+        row = self.ready(question='Explain composite supply. PAN ABCDE1234F GSTIN 27ABCDE1234F1Z5')
+        self.assertIn('[GSTIN_REDACTED]', row['question'])
+        self.assertIn('[PAN_REDACTED]', row['question'])
+        for text in [json.dumps(self.provider.calls), json.dumps(row),
+                     self.client.get('/queries/'+row['id'], headers=self.headers(self.plus)).text]:
+            self.assertNotIn('ABCDE1234F', text)
+            self.assertNotIn('27ABCDE1234F1Z5', text)
+
     def test_explicit_approval_releases_draft_and_server_citations_only(self):
         row = self.ready()
         response = self.approve(row)
@@ -193,11 +202,19 @@ class GenerationApiTests(unittest.TestCase):
         self.assertIsNone(response.json()["draft_text"])
         self.assertIsNone(response.json()["packet"])
 
-    def test_missing_date_or_topic_never_calls_model(self):
+    def test_missing_date_or_topic_can_draft_privately_without_inventing_context(self):
         for changes in [{"as_of": None}, {"topic_ids": []}]:
             row = self.ready(**changes)
-            self.assertEqual(row["status"], "clarification_required")
-        self.assertEqual(self.provider.calls, [])
+            self.assertEqual(row["status"], "pending_review")
+            data = self.provider.calls[-1]
+            self.assertEqual(data["as_of"], changes.get("as_of", "2023-03-01"))
+            self.assertEqual(data["topic_ids"], changes.get("topic_ids", ["other_gst"]))
+            self.assertFalse(data["current_law_verified"])
+            public = self.client.get("/queries/" + row["id"], headers=self.headers(self.plus)).json()
+            self.assertIsNone(public["answer"])
+            self.assertEqual(public["citations"], [])
+            self.assertNotIn("draft_text", public)
+        self.assertEqual(len(self.provider.calls), 2)
 
     def test_retrieval_failure_never_calls_model(self):
         self.retrieval.fail = True
@@ -205,15 +222,15 @@ class GenerationApiTests(unittest.TestCase):
         self.assertEqual(row["packet"]["review_reasons"], ["retrieval_unavailable"])
         self.assertEqual(self.provider.calls, [])
 
-    def test_model_clarification_and_uncertainty_never_published_automatically(self):
+    def test_model_clarification_is_sent_without_publishing_an_answer(self):
         self.provider.raw["status"] = "needs_clarification"
         for field in ["book_explanation", "latest_notification", "practical_effect"]:
             self.provider.raw[field] = []
-        self.provider.raw["clarification_question"] = "PRIVATE_MODEL_CLARIFICATION"
+        self.provider.raw["clarification_question"] = "Which goods and services are supplied together?"
         row = self.ready()
-        self.assertEqual(row["status"], "pending_review")
+        self.assertEqual(row["status"], "clarification_required")
         response = self.client.get("/queries/" + row["id"], headers=self.headers(self.plus))
-        self.assertNotIn("PRIVATE_MODEL_CLARIFICATION", response.text)
+        self.assertEqual(response.json()['message'], self.provider.raw['clarification_question'])
         self.assertIsNone(response.json()["answer"])
 
     def test_firm_privacy_default_blocks_only_external_generation_not_retrieval(self):

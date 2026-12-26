@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
+from .notification_identity import GAZETTE_PREFIX, KEY_PATTERN, PUBLICATION_MAX_SOURCES, NotificationSeries, NotificationTopic
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -32,7 +34,7 @@ class PlanChange(StrictModel):
 class Question(StrictModel):
     question: str = Field(min_length=1, max_length=4000)
     as_of: date | None = None
-    topic_ids: list[Literal["renewable_energy", "pencil_sharpeners", "other_gst"]] = Field(default_factory=list, max_length=3)
+    topic_ids: list[NotificationTopic] = Field(default_factory=list, max_length=3)
     parent_query_id: UUID | None = None
 
 
@@ -94,6 +96,11 @@ class AdminQuery(BaseModel):
     draft_text: str | None
     packet: dict | None
     expires_at: datetime
+    username: str | None = None
+    answer: str | None = None
+    approval_kind: str | None = None
+    released_citation_ids: list[str] = Field(default_factory=list)
+    message: str | None = None
 
 
 class SourceAnchor(StrictModel):
@@ -112,11 +119,23 @@ class NotificationAnchors(StrictModel):
 class NotificationClause(StrictModel):
     id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
     subject: str = Field(min_length=5, max_length=300)
-    topic_id: Literal["renewable_energy", "pencil_sharpeners", "other_gst"]
-    source_refs: list[str] = Field(min_length=1, max_length=60)
+    topic_id: NotificationTopic
+    source_refs: list[str] = Field(max_length=60)
+    source_excerpts: list[SourceAnchor] = Field(default_factory=list, max_length=20)
     provisions: list[str] = Field(min_length=1, max_length=20)
     operative_change: str = Field(min_length=5, max_length=2000)
-    complete_clause_confirmed: Literal[True]
+    complete_clause_confirmed: bool
+    fragment_review_only: bool = False
+
+    @model_validator(mode="after")
+    def check_evidence(self):
+        if not (self.source_refs or self.source_excerpts):
+            raise ValueError("At least one source item or excerpt is required")
+        if self.complete_clause_confirmed == self.fragment_review_only:
+            raise ValueError("Confirm completeness or mark a fragment as review-only")
+        if self.source_excerpts and not self.fragment_review_only:
+            raise ValueError("Use full source items for complete clauses")
+        return self
 
 
 class NotificationReview(StrictModel):
@@ -124,10 +143,11 @@ class NotificationReview(StrictModel):
     stage_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     issued_on: date
     effective_from: date
-    amends: str | None = Field(default=None, pattern=r"^central_tax(?:_rate)?:[1-9][0-9]{0,2}/[0-9]{4}$")
+    amends: str | None = Field(default=None, pattern=KEY_PATTERN)
+    retrospective_effect_confirmed: bool = False
     source_checked: Literal[True]
     anchors: NotificationAnchors
-    clauses: list[NotificationClause] = Field(min_length=1, max_length=20)
+    clauses: list[NotificationClause] = Field(min_length=1, max_length=350)
 
 
 class SourceRejection(StrictModel):
@@ -137,7 +157,7 @@ class SourceRejection(StrictModel):
 
 
 class PublicationPrepare(StrictModel):
-    version_ids: list[str] = Field(min_length=1, max_length=10)
+    version_ids: list[str] = Field(min_length=1, max_length=PUBLICATION_MAX_SOURCES)
     base_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
@@ -152,9 +172,15 @@ class UploadReservation(StrictModel):
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     byte_count: int = Field(ge=1, le=25 * 1024 * 1024)
     replaces_document_id: str | None = Field(default=None, min_length=1, max_length=200)
-    series: Literal["central_tax", "central_tax_rate"] | None = None
-    number: int | None = Field(default=None, ge=1, le=999)
+    series: NotificationSeries | None = None
+    number: int | None = Field(default=None, ge=1, le=9999)
     year: int | None = Field(default=None, ge=2000, le=2099)
+
+    @model_validator(mode="after")
+    def check_series_number(self):
+        if self.number and self.number > 999 and self.series not in GAZETTE_PREFIX:
+            raise ValueError("Notification numbers above 999 require a Gazette S.O. or G.S.R. identifier")
+        return self
 
 
 class BookReview(StrictModel):

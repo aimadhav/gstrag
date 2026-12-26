@@ -174,8 +174,8 @@ class VectorTests(unittest.TestCase):
     def test_stale_snapshot_is_filtered_out(self):
         row = next(iter(self.session.rows["icai_books"].values()))
         row["metadata"]["corpus_id"] = "old-snapshot"
-        result = self.store.search(VECTOR, "plus")
-        self.assertEqual({r["source_type"] for r, _ in result}, {"notification"})
+        with self.assertRaisesRegex(ValueError, "expected namespace"):
+            self.store.search(VECTOR, "plus")
 
     def test_repeated_upsert_is_idempotent(self):
         self.store.upsert([VECTOR] * 3)
@@ -208,6 +208,27 @@ class VectorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.search(VECTOR, "plus", k)
         self.assertEqual(self.session.calls, [])
+
+    def test_read_retries_then_recovers_without_logging_secrets(self):
+        from unittest.mock import patch
+        with patch.object(self.session, "request", side_effect=[
+                requests.Timeout("PRIVATE_SECRET"), Response({}, 503), Response(self.session.info)]) as call, \
+             patch("gst_rag.vector_store.time.sleep") as sleep, \
+             self.assertLogs("gst_rag.vector_store", level="WARNING") as logs:
+            self.store.connect()
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.5, 1.0])
+        self.assertNotIn("PRIVATE_SECRET", str(logs.output))
+        self.assertIn("status=503", str(logs.output))
+
+    def test_writes_and_permanent_failures_are_not_retried(self):
+        for method, path, code in [("POST","/vectors/upsert",503), ("GET","/indexes/test",401),
+                                   ("POST","/query",429)]:
+            self.session.calls.clear()
+            self.session.response = Response({},code)
+            with self.assertRaisesRegex(RuntimeError, str(code)):
+                self.store.request(method,path)
+            self.assertEqual(len(self.session.calls),1)
 
     def test_transport_and_provider_error_bodies_redacted(self):
         for response in [requests.Timeout("PRIVATE_KEY_REQUEST"), Response({"error": "PRIVATE_KEY_REQUEST"}, 401),

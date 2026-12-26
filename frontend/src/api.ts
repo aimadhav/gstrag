@@ -1,12 +1,21 @@
 import type { AdminQuery, Client, Decision, Health, Plan, Query, Question, Source, User,
   IncomingSource, SourceDetail, SourceReview, SourceDecision, CorpusStatus, Publication, SyncJob, SyncStatus,
-  UploadedSource, UploadDetail, UploadSpec, BookDecision } from './types';
+  UploadedSource, UploadDetail, UploadSpec, BookDecision, PublishedNotification } from './types';
 
 export class ApiError extends Error {
   constructor(public status: number, public code: string) { super(code); }
 }
 
+export function uploadLimit() {
+  return import.meta.env.MODE === 'vercel'
+    ? { bytes: 4_000_000, label: '4 MB' }
+    : { bytes: 25 * 1024 * 1024, label: '25 MB' };
+}
+
 const messages: Record<string, string> = {
+  hosting_storage_unconfigured: 'This hosted workspace is not connected to persistent storage yet. Sign-in and live research will be available once hosting setup is complete.',
+  gateway_upload_too_large: 'This hosted workspace accepts PDFs up to 4 MB. Split the document into chapter PDFs.',
+  hosting_backend_unavailable: 'The research service is temporarily unavailable. Please try again shortly.',
   invalid_credentials: 'That username or password was not recognised.',
   invalid_or_expired_credentials: 'Your session has ended. Please sign in again.',
   query_expired: 'This answer has passed its 30-day retention window.',
@@ -30,7 +39,7 @@ const messages: Record<string, string> = {
   review_date_evidence_ambiguous: 'The date quote is ambiguous. Select a short, exact date excerpt.',
   notification_identity_not_supported: 'The identity quote does not support this notification number and series.',
   amendment_target_not_supported: 'The amendment target does not match its source quote.',
-  retrospective_effect_requires_separate_policy: 'Retrospective notifications need a separate review policy. Do not approve through this form.',
+  retrospective_effect_requires_separate_policy: 'Confirm the earlier effective date and quote the original clause that expressly states it.',
   corrigendum_or_series_requires_separate_policy: 'This document type or series needs a separate review policy.',
   notification_already_present_requires_revision_policy: 'This notification is already in the corpus. A replacement workflow is needed.',
   source_review_missing_or_changed: 'A selected source review is missing or changed. Refresh the selection.',
@@ -59,24 +68,36 @@ const messages: Record<string, string> = {
   notification_identity_required: 'Enter the notification series, number and year. They will be checked against source quotes during review.',
 };
 export function errorMessage(error: unknown): string {
+  if (error instanceof ApiError && error.code === 'uploaded_pdf_size_limit') return `Choose a non-empty PDF no larger than ${uploadLimit().label}.`;
   if (error instanceof ApiError) return messages[error.code] || (error.status === 422
     ? 'Check the form fields and try again.' : error.status === 404 ? 'This item is no longer available.' : 'The request could not be completed. Please refresh and try again.');
   return error instanceof Error && error.message === 'sample_pdf_unavailable'
     ? 'PDF viewing uses the real backend. The sample preview contains no PDF files.'
-    : 'Could not reach the local API. Check that the backend is running.';
+    : 'Could not reach the API. Check that the backend is running.';
 }
 
 export class ApiClient implements Client {
   sample = false;
   private token = '';
-  constructor(private base = import.meta.env.DEV ? '/api' : '', private expired: () => void = () => {}) {}
+  // Public same-origin routing; internal runtime service bindings never enter the browser bundle.
+  constructor(private base = import.meta.env.DEV || import.meta.env.MODE === 'vercel' ? '/api' : '', private expired: () => void = () => {}) {}
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers = new Headers(init.headers);
     const tokenUsed = this.token;
     if (tokenUsed) headers.set('Authorization', `Bearer ${tokenUsed}`);
     if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-    const response = await fetch(this.base + path, { ...init, headers, cache: 'no-store', credentials: 'omit' });
+    const started = performance.now();
+    let response: Response;
+    try {
+      response = await fetch(this.base + path, { ...init, headers, cache: 'no-store', credentials: 'omit' });
+      console.info('[BharatGST timing]', { event: 'api.response', method: init.method || 'GET',
+        durationMs: Math.round(performance.now() - started), status: response.status,
+        requestId: response.headers.get('X-Request-ID'), queryId: response.headers.get('X-Query-ID') });
+    } catch (error) {
+      console.info('[BharatGST timing]', { event: 'api.failed', durationMs: Math.round(performance.now() - started) });
+      throw error;
+    }
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       if (response.status === 401 && path !== '/auth/token' && tokenUsed === this.token) { this.logout(); this.expired(); }
@@ -95,6 +116,13 @@ export class ApiClient implements Client {
   logout() { this.token = ''; }
   me() { return this.request<User>('/me'); }
   health() { return this.request<Health>('/health'); }
+  async notifications() {
+    const rows: PublishedNotification[] = [];
+    for (let offset = 0; ; offset += 100) {
+      const page = await this.request<PublishedNotification[]>(`/notifications?limit=100&offset=${offset}`);
+      rows.push(...page); if (page.length < 100) return rows;
+    }
+  }
   async queries() {
     // Page through the API's 100-row maximum, instead of silently dropping older chats.
     const rows: Query[] = [];
@@ -105,10 +133,10 @@ export class ApiClient implements Client {
     }
   }
   submit(data: Question) { return this.request<Query>('/queries', { method: 'POST', body: JSON.stringify(data) }); }
-  async reviews() {
+  async reviews(scope: 'pending' | 'all' = 'pending') {
     const rows: AdminQuery[] = [];
     for (let offset = 0; ; offset += 100) {
-      const page = await this.request<AdminQuery[]>(`/admin/reviews?limit=100&offset=${offset}`);
+      const page = await this.request<AdminQuery[]>(`/admin/reviews?limit=100&offset=${offset}${scope === 'all' ? '&scope=all' : ''}`);
       rows.push(...page);
       if (page.length < 100) return rows;
     }
@@ -157,7 +185,7 @@ export class ApiClient implements Client {
     }
   }
   async uploadFile(file: File, spec: UploadSpec) {
-    if (file.size > 25 * 1024 * 1024 || !file.size) throw new ApiError(413, 'uploaded_pdf_size_limit');
+    if (file.size > uploadLimit().bytes || !file.size) throw new ApiError(413, 'uploaded_pdf_size_limit');
     const bytes = await file.arrayBuffer();
     const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))).map((n) => n.toString(16).padStart(2, '0')).join('');
     const reserved = await this.request<UploadedSource>('/admin/uploads', { method: 'POST', body: JSON.stringify({ ...spec, sha256, byte_count: file.size }) });

@@ -11,6 +11,53 @@ async function loggedIn(expired = () => {}) {
 }
 
 describe('API boundary', () => {
+  it('rejects a file above the hosted gateway limit before reservation or upload', async () => {
+    vi.stubEnv('MODE', 'vercel');
+    try {
+      const file = new File(['synthetic'], 'chapter.pdf', { type: 'application/pdf' });
+      Object.defineProperty(file, 'size', { value: 4_000_001 });
+      await expect(new ApiClient('/api').uploadFile(file, { source_type: 'icai_book', title: 'Synthetic chapter', replaces_document_id: null })).rejects.toMatchObject({ status: 413, code: 'uploaded_pdf_size_limit' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(errorMessage(new ApiError(413, 'uploaded_pdf_size_limit'))).toContain('4 MB');
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it('explains a hosted backend that is waiting for persistent storage', async () => {
+    fetchMock.mockResolvedValueOnce(response({ error: 'hosting_storage_unconfigured' }, 503));
+    const client = new ApiClient('/api');
+    await expect(client.login('fixture', 'synthetic-password-fixture')).rejects.toMatchObject({ status: 503, code: 'hosting_storage_unconfigured' });
+    const message = errorMessage(new ApiError(503, 'hosting_storage_unconfigured'));
+    expect(message).toContain('persistent storage');
+    expect(message).toContain('Sign-in and live research');
+    expect(message).not.toContain('local API');
+  });
+  it.each([
+    { mode: 'vercel', development: false, expected: '/api/health' },
+    { mode: 'production', development: false, expected: '/health' },
+    { mode: 'development', development: true, expected: '/api/health' },
+  ])('uses the correct default API path for $mode', async ({ mode, development, expected }) => {
+    vi.stubEnv('MODE', mode); vi.stubEnv('DEV', development);
+    try {
+      fetchMock.mockResolvedValueOnce(response({ status: 'ok' }));
+      await new ApiClient().health();
+      expect(fetchMock.mock.calls[0][0]).toBe(expected);
+      expect(fetchMock.mock.calls[0][1].cache).toBe('no-store');
+      expect(fetchMock.mock.calls[0][1].credentials).toBe('omit');
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it('paginates all admin conversations including completed messages', async () => {
+    const client = await loggedIn();
+    fetchMock.mockResolvedValueOnce(response(Array(100).fill({ id: 'a', status: 'approved' }))).mockResolvedValueOnce(response([{ id: 'b', status: 'queued' }]));
+    expect(await client.reviews('all')).toHaveLength(101);
+    expect(fetchMock.mock.calls.at(-2)?.[0]).toBe('/api/admin/reviews?limit=100&offset=0&scope=all');
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/admin/reviews?limit=100&offset=100&scope=all');
+  });
+  it('paginates the safe published notification catalogue with authentication', async () => {
+    const client = await loggedIn(); fetchMock.mockResolvedValueOnce(response(Array(100).fill({ key: 'sample' }))).mockResolvedValueOnce(response([{ key: 'last' }]));
+    expect(await client.notifications()).toHaveLength(101);
+    const [url, options] = fetchMock.mock.calls.at(-1)!;
+    expect(url).toBe('/api/notifications?limit=100&offset=100');
+    expect(options.headers.get('Authorization')).toBe('Bearer SYNTHETIC_SESSION_TOKEN');
+  });
   it('reserves by hash then transfers raw PDF bytes without a filename or token in its URL', async () => {
     const { webcrypto } = await import('node:crypto'); vi.stubGlobal('crypto', webcrypto);
     const client = await loggedIn(); const file = new File(['synthetic'], '../../book.pdf', { type: 'application/pdf' });
@@ -61,6 +108,11 @@ describe('API boundary', () => {
     const [url, init] = fetchMock.mock.calls[2];
     expect(url).toBe('/api/queries'); expect(Object.keys(JSON.parse(init.body))).toEqual(['question', 'as_of', 'topic_ids', 'parent_query_id']);
     expect(init.cache).toBe('no-store'); expect(init.credentials).toBe('omit');
+  });
+  it('sends question-only requests without supplying date or topic defaults', async () => {
+    const client = await loggedIn(); fetchMock.mockResolvedValueOnce(response({ id: 'q' }));
+    await client.submit({ question: 'Explain composite supply.' });
+    expect(JSON.parse(fetchMock.mock.calls.at(-1)?.[1].body)).toEqual({ question: 'Explain composite supply.' });
   });
   it('paginates conversation history instead of dropping the 101st item', async () => {
     const client = await loggedIn(); fetchMock.mockResolvedValueOnce(response(Array(100).fill({ id: 'a' }))).mockResolvedValueOnce(response([{ id: 'b' }]));

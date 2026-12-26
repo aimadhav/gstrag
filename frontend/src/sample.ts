@@ -58,17 +58,21 @@ export class SampleClient implements Client {
   logout() {}
   async me() { return this.clone(this.current); }
   async health() { return { status: 'ok', retriever: 'sample only', generation: 'sample_only' }; }
+  async notifications() { return [
+    { key: 'sample-notification-2', title: 'Sample notification · example B', issued_on: '2025-02-01', effective_from: '2025-02-02' },
+    { key: 'sample-notification-1', title: 'Sample notification · example A', issued_on: '2025-01-01', effective_from: '2025-01-02' },
+  ]; }
   async queries() { return this.clone(this.rows); }
   async submit(data: Question) {
     const id = `sample-${crypto.randomUUID()}`;
     const parent = this.rows.find((row) => row.id === data.parent_query_id);
-    const row: Query = { ...data, id, conversation_id: parent?.conversation_id || id, parent_query_id: parent?.id || null,
-      status: 'pending_review', message: 'Sample question saved in this tab only. Real answers need admin approval.',
+    const row: Query = { ...data, as_of: data.as_of ?? null, topic_ids: data.topic_ids ?? [], id, conversation_id: parent?.conversation_id || id, parent_query_id: parent?.id || null,
+      status: 'pending_review', message: 'Sample question saved in this tab only. This example needs admin review.',
       answer: null, citations: [], approval_kind: null, created_at: new Date().toISOString(),
       expires_at: new Date(Date.now() + 30 * 86400000).toISOString() };
     this.rows.unshift(row); this.inbox.unshift(this.makeReview(row)); return this.clone(row);
   }
-  async reviews() { this.admin(); return this.clone(this.inbox.filter((r) => r.status === 'pending_review')); }
+  async reviews(scope: 'pending' | 'all' = 'pending') { this.admin(); return this.clone(this.inbox.filter((r) => scope === 'all' || r.status === 'pending_review')); }
   async review(id: string) {
     this.admin(); const row = this.inbox.find((r) => r.id === id);
     if (!row) throw new ApiError(404, 'query_not_found'); return this.clone(row);
@@ -87,6 +91,8 @@ export class SampleClient implements Client {
       if (Array.from(text.matchAll(/\[(S[1-9][0-9]*)\]/g)).some((m) => !data.citation_ids.includes(m[1]))) throw new ApiError(422, 'inline_citations_must_be_in_approval_selection');
     }
     row.status = data.action === 'refuse' ? 'refused' : data.action === 'request_clarification' ? 'clarification_required' : 'approved';
+    row.answer = row.status === 'approved' ? (data.action === 'approve' ? row.draft_text : data.text || null) : null;
+    row.approval_kind = data.action; row.released_citation_ids = data.citation_ids;
     row.revision += 1; this.inbox[this.inbox.findIndex((r) => r.id === id)] = row;
     const query: Query = {
       ...row, created_at: new Date().toISOString(), status: row.status === 'refused' ? 'safe_refusal' : row.status,

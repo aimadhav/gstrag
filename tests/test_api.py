@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 import jwt
@@ -92,6 +93,11 @@ class ApiTests(unittest.TestCase):
         for url in ["/me", "/queries", "/admin/reviews", "/admin/sources", "/admin/sources/synthetic/pdf"]:
             self.assertEqual(self.client.get(url).status_code, 401)
 
+    def test_chat_masks_identifiers_before_store_receives_question(self):
+        with patch.object(self.store, 'enqueue', wraps=self.store.enqueue) as enqueue:
+            self.submit(question='Does PAN ABCDE1234F determine GST registration?')
+        self.assertEqual(enqueue.call_args.args[1], 'Does PAN [PAN_REDACTED] determine GST registration?')
+
     def test_json_login_returns_token_not_password_hash(self):
         response = self.client.post("/auth/token", json={"username": "PLUS-USER", "password": self.password})
         self.assertEqual(response.status_code, 200)
@@ -150,13 +156,38 @@ class ApiTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_SOURCE", json.dumps(public))
         self.assertNotIn("pdf_url", json.dumps(public))
 
-    def test_missing_date_or_topic_clarifies_without_retrieval(self):
+    def test_missing_date_or_topic_retrieves_for_private_review_without_defaults(self):
         for changes in [{"as_of": None}, {"topic_ids": []}]:
             queued = self.submit(**changes)
             self.app.state.worker.run_once()
             public = self.client.get("/queries/" + queued["id"], headers=self.headers(self.plus)).json()
-            self.assertEqual(public["status"], "clarification_required")
-        self.assertEqual(self.fake.calls, [])
+            self.assertEqual(public["status"], "pending_review")
+            self.assertIsNone(public["answer"])
+            self.assertEqual(public["citations"], [])
+            self.assertEqual(public["as_of"], changes.get("as_of", "2023-03-01"))
+            self.assertEqual(public["topic_ids"], changes.get("topic_ids", ["pencil_sharpeners"]))
+            reason = ("transaction_date_not_provided_applicability_requires_review" if "as_of" in changes
+                      else "topic_not_provided_notification_scope_requires_review")
+            self.assertIn(reason, self.private(queued["id"])["packet"]["review_reasons"])
+        self.assertEqual(self.fake.calls, [("Synthetic question", ["pencil_sharpeners"], None, "plus"),
+                                          ("Synthetic question", [], "2023-03-01", "plus")])
+
+    def test_question_only_request_reaches_admin_review_without_exposing_evidence(self):
+        result = self.client.post("/queries", headers=self.headers(self.plus), json={"question": "Explain a GST concept"})
+        self.assertEqual(result.status_code, 202)
+        queued = result.json()
+        self.app.state.worker.run_once()
+        public = self.client.get("/queries/" + queued["id"], headers=self.headers(self.plus)).json()
+        self.assertEqual(public["status"], "pending_review")
+        self.assertIsNone(public["as_of"])
+        self.assertEqual(public["topic_ids"], [])
+        self.assertIsNone(public["answer"])
+        self.assertEqual(public["citations"], [])
+        self.assertNotIn("PRIVATE_SOURCE", json.dumps(public))
+        packet = self.private(queued["id"])["packet"]
+        self.assertEqual(len(packet["citations"]), 1)
+        self.assertIn("transaction_date_not_provided_applicability_requires_review", packet["review_reasons"])
+        self.assertIn("topic_not_provided_notification_scope_requires_review", packet["review_reasons"])
 
     def test_draft_remains_admin_only_on_detail_and_lists(self):
         row = self.ready()
@@ -225,7 +256,11 @@ class ApiTests(unittest.TestCase):
         self.store.set_plan(self.pro["id"], "plus")
         followup = self.submit(self.pro, question="New standalone followup", parent_query_id=row["id"])
         self.app.state.worker.run_once()
-        self.assertEqual(self.fake.calls[-1], ("New standalone followup", ["pencil_sharpeners"], "2023-03-01", "plus"))
+        question, topics, date, plan = self.fake.calls[-1]
+        self.assertEqual(question, 'New standalone followup')
+        self.assertNotIn('Synthetic question', question)
+        self.assertNotIn('OLD_APPROVED_PRO_CONTENT', question)
+        self.assertEqual((topics, date, plan), (["pencil_sharpeners"], "2023-03-01", "plus"))
         old = self.client.get("/queries/" + row["id"], headers=self.headers(self.pro)).json()
         self.assertEqual(old["answer"], "OLD_APPROVED_PRO_CONTENT")
         self.assertEqual(old["conversation_id"], followup["conversation_id"])

@@ -1,10 +1,11 @@
-"""Single-process review API. Optional Gemini drafting, NEVER auto-approval."""
+"""Single-process API with evidence-bound answers and exceptional human review."""
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 import secrets
 from typing import Annotated
+from typing import Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Header, Response, Request
@@ -25,6 +26,10 @@ from .store import StateError, Store
 from .sync_jobs import SyncJobs, SyncWorker, import_notifications
 from .uploads import Uploads, UploadWorker, MAX_BYTES
 from .notification_feed import SyncError
+from .public_notifications import notification_catalog
+from .guardrails import NemoGuard
+from .telemetry import Telemetry
+from .request_timing import configure_timing, correlation, timed
 
 
 class SyncRequest(BaseModel):
@@ -39,7 +44,7 @@ def public_query(row):
     status = "safe_refusal" if row["status"] == "refused" else row["status"]
     messages = {"queued": "Your question is queued.", "processing": "Your question is being checked.",
                 "pending_review": "This query needs admin review before an answer can be shown.",
-                "approved": "Your approved answer is ready."}
+                "approved": "Your answer is ready." if row["approval_kind"] == "automatic" else "Your approved answer is ready."}
     return {"id": row["id"], "conversation_id": row["conversation_id"], "parent_query_id": row["parent_query_id"],
         "question": row["question"], "as_of": row["as_of"], "topic_ids": json.loads(row["topic_ids"]),
         "status": status, "message": messages.get(status, row["public_message"] or "Further clarification is required."),
@@ -53,14 +58,22 @@ def admin_query(row):
     return {k: row[k] for k in ["id", "user_id", "question", "conversation_id", "parent_query_id", "as_of",
                                "status", "revision", "plan_at_retrieval", "draft_text"]} | {
         "topic_ids": json.loads(row["topic_ids"]), "packet": json.loads(row["private_packet"]) if row["private_packet"] else None,
-        "expires_at": timestamp(row["expires_at"])}
+        "expires_at": timestamp(row["expires_at"]), "username": row.get('username'),
+        "answer": row['answer_text'] if row['status'] == 'approved' else None, "approval_kind": row['approval_kind'],
+        "released_citation_ids": [c['citation_id'] for c in json.loads(row['citations'])], 'message': row['public_message']}
 
 
 def create_app(settings=None, store=None, service_factory=None, drafter=None, publications=None, sync_runner=None, upload_parser=None):
+    configure_timing()
     settings = settings or Settings.local()
     store = store or Store(settings.db_path)
     drafter = drafter or DraftingService(settings)
-    worker = Worker(store, service_factory or (lambda: RetrievalService(settings)), drafter)
+    telemetry = Telemetry(settings.langfuse_enabled, capture_chat_io=settings.langfuse_capture_chat_io,
+                          capture_stage_io=settings.langfuse_capture_stage_io)
+    worker = Worker(store, service_factory or (lambda: RetrievalService(settings)), drafter,
+                    NemoGuard(settings.nemo_enabled, lightning_primary=settings.nemo_lightning_primary,
+                              nvidia_shadow=settings.nemo_nvidia_shadow,
+                              nvidia_key=settings.nvidia_api_key, nvidia_model=settings.nemo_nvidia_model), telemetry)
     publications = publications or Publications(settings.root)
     uploads = Uploads(settings.root, publications, **({"parser": upload_parser} if upload_parser else {}))
     upload_worker = UploadWorker(uploads)
@@ -85,11 +98,27 @@ def create_app(settings=None, store=None, service_factory=None, drafter=None, pu
             sync_worker.close()
             upload_worker.close()
 
-    app = FastAPI(title="GST RAG local review API", version="0.1.0", lifespan=lifespan,
-                  description="Local resume project. Optional evidence-bound Gemini drafts remain private until explicit admin approval.")
+    app = FastAPI(title="Bharat GST review API", version="0.1.0", lifespan=lifespan,
+                  description="Local resume project. Grounded low-risk answers are automatic; exceptional cases stay private for admin review.")
     app.state.store, app.state.worker, app.state.settings = store, worker, settings
     app.state.sync_jobs, app.state.sync_worker = sync_jobs, sync_worker
     app.state.uploads, app.state.upload_worker = uploads, upload_worker
+
+    @app.middleware('http')
+    async def request_timing(request: Request, call_next):
+        # Route templates avoid logging identifiers or query strings.
+        with correlation() as trace_id, timed('api.request') as status:
+            response = await call_next(request)
+            status(response.status_code)
+            route = request.scope.get('route')
+            from .request_timing import log
+            log.info(json.dumps({'event': 'api.route', 'trace_id': trace_id, 'method': request.method,
+                                 'route': getattr(route, 'path', 'unmatched'),
+                                 'query_id': getattr(request.state, 'query_id', None)}))
+            response.headers['X-Request-ID'] = trace_id
+            if getattr(request.state, 'query_id', None):
+                response.headers['X-Query-ID'] = request.state.query_id
+            return response
 
     @app.exception_handler(SyncError)
     async def ingestion_conflict(request, exc):
@@ -165,6 +194,8 @@ def create_app(settings=None, store=None, service_factory=None, drafter=None, pu
     @app.get("/health")
     def health():
         return {"status": "ok", "generation": drafter.configuration_status(), "retriever": settings.retriever,
+                "guardrails": worker.guard.status,
+                "privacy": 'identifier_masking_enabled', "tracing": telemetry.status,
                 "notification_sync": ("ready" if sync_worker.ready else "unavailable")
                 if settings.notification_sync_enabled else "disabled",
                 "upload_worker": "ready" if upload_worker.ready else "unavailable"}
@@ -181,6 +212,11 @@ def create_app(settings=None, store=None, service_factory=None, drafter=None, pu
     def me(user=Depends(current_user)):
         return user
 
+    @app.get("/notifications")
+    def published_notifications(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0), user=Depends(current_user)):
+        # Both plans can see notification identities/dates, never PDFs, paths or excerpts.
+        return notification_catalog(corpus())[offset:offset + limit]
+
     @app.post("/admin/users", response_model=UserView, status_code=201)
     def create_user(body: NewUser, actor=Depends(admin)):
         return store.create_user(body.username, PASSWORDS.hash(body.password.get_secret_value()), body.plan)
@@ -194,9 +230,11 @@ def create_app(settings=None, store=None, service_factory=None, drafter=None, pu
         return store.set_plan(str(user_id), body.plan)
 
     @app.post("/queries", response_model=QueryView, status_code=202)
-    def submit(body: Question, user=Depends(current_user)):
-        row = store.enqueue(user["id"], body.question, body.as_of.isoformat() if body.as_of else None,
+    def submit(body: Question, request: Request, user=Depends(current_user)):
+        question = worker.guard.mask_input(body.question)
+        row = store.enqueue(user["id"], question, body.as_of.isoformat() if body.as_of else None,
                             list(dict.fromkeys(body.topic_ids)), str(body.parent_query_id) if body.parent_query_id else None)
+        request.state.query_id = row['id']
         worker.wake_event.set()
         return public_query(row)
 
@@ -210,8 +248,9 @@ def create_app(settings=None, store=None, service_factory=None, drafter=None, pu
         return public_query(store.query(str(query_id), user["id"]))
 
     @app.get("/admin/reviews", response_model=list[AdminQuery])
-    def reviews(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0), actor=Depends(admin)):
-        return [admin_query(r) for r in store.queries(review_only=True, limit=limit, offset=offset)]
+    def reviews(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
+                scope: Literal['pending', 'all'] = 'pending', actor=Depends(admin)):
+        return [admin_query(r) for r in store.queries(review_only=scope == 'pending', limit=limit, offset=offset)]
 
     @app.get("/admin/queries/{query_id}", response_model=AdminQuery)
     def private_query(query_id: UUID, actor=Depends(admin)):

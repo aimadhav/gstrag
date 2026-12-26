@@ -89,6 +89,8 @@ class Store:
         return self.user(user_id=user_id)
 
     def enqueue(self, user_id, question, as_of, topics, parent_id=None):
+        from .privacy import redact_sensitive
+        question = redact_sensitive(question)
         now, query_id = self.clock(), str(uuid4())
         with self.connection() as db:
             parent = None
@@ -109,24 +111,48 @@ class Store:
 
     def query(self, query_id, user_id=None):
         with self.connection() as db:
-            row = db.execute("SELECT * FROM queries WHERE id=?" + (" AND user_id=?" if user_id else ""),
+            row = db.execute("SELECT q.*,u.username FROM queries q JOIN users u ON u.id=q.user_id WHERE q.id=?" + (" AND q.user_id=?" if user_id else ""),
                              (query_id, user_id) if user_id else (query_id,)).fetchone()
             self._live(row)
             return dict(row)
 
     def queries(self, user_id=None, conversation_id=None, review_only=False, limit=50, offset=0):
-        terms, args = ["expires_at> ?"], [self.clock()]
+        terms, args = ["q.expires_at> ?"], [self.clock()]
         if user_id:
-            terms.append("user_id=?")
+            terms.append("q.user_id=?")
             args.append(user_id)
         if conversation_id:
-            terms.append("conversation_id=?")
+            terms.append("q.conversation_id=?")
             args.append(conversation_id)
         if review_only:
-            terms.append("status='pending_review'")
+            terms.append("q.status='pending_review'")
         with self.connection() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM queries WHERE " + " AND ".join(terms)
-                    + " ORDER BY created_at DESC, id LIMIT ? OFFSET ?", (*args, limit, offset))]
+            return [dict(r) for r in db.execute("SELECT q.*,u.username FROM queries q JOIN users u ON u.id=q.user_id WHERE " + " AND ".join(terms)
+                    + " ORDER BY q.created_at DESC, q.id LIMIT ? OFFSET ?", (*args, limit, offset))]
+
+    def conversation_context(self, parent_id, user_id, plan):
+        """Bounded ancestor turns, owner/expiry checked; old Pro answers excluded after downgrade."""
+        import re
+        groups, seen = [], set()
+        with self.connection() as db:
+            while parent_id and parent_id not in seen and len(groups) < 3:
+                seen.add(parent_id)
+                row = db.execute("SELECT question,answer_text,citations,status,parent_query_id,public_message FROM queries "
+                    "WHERE id=? AND user_id=? AND expires_at>?", (parent_id, user_id, self.clock())).fetchone()
+                if row is None:
+                    break
+                turns = [{"role": "user", "text": row['question'][:600]}]
+                citations = json.loads(row['citations'])
+                permitted = {'icai_book', 'notification'} | ({'firm_book'} if plan == 'pro' else set())
+                if (row['status'] == 'approved' and row['answer_text'] and citations
+                        and all(c.get('source_type') in permitted for c in citations)):
+                    turns.append({"role": "assistant", "text": re.sub(r'\[S[1-9][0-9]*\]', '', row['answer_text'])[:800]})
+                elif row['status'] == 'clarification_required' and row['public_message']:
+                    turns.append({'role': 'assistant', 'text': row['public_message'][:500]})
+                groups.append(turns)
+                parent_id = row['parent_query_id']
+        from .privacy import sanitize_payload
+        return sanitize_payload([turn for group in reversed(groups) for turn in group])
 
     def recover_processing(self):
         # Single-process demo only; do not run several independent worker owners.
@@ -162,6 +188,89 @@ class Store:
             if row["current_plan"] != job["plan_at_retrieval"] or not row["active"]:
                 db.execute("UPDATE queries SET status='queued',plan_at_retrieval=NULL,private_packet=NULL,draft_text=NULL,revision=revision+1 WHERE id=?", (job["id"],))
                 return False
+            action = packet.get('delivery', {}).get('action')
+            if action in {'conversation', 'clarification', 'refusal'}:
+                from .quality import POLICY_VERSION, smalltalk_reply
+                if packet['delivery'].get('policy') != POLICY_VERSION:
+                    action = None
+                else:
+                    text = smalltalk_reply(row['question']) if action == 'conversation' else packet['delivery'].get('message')
+                    if action == 'clarification':
+                        from .generation import validate_answer
+                        from .quality import QualityVerdict
+                        generated = packet.get('generated_answer', {})
+                        try:
+                            if packet.get('generation') == 'local_query_clarification':
+                                from .conversation import route_question
+                                history = self.conversation_context(row['parent_query_id'], row['user_id'], row['current_plan'])
+                                canonical = route_question(row['question'], history).clarification
+                                if not canonical:
+                                    raise ValueError('No ambiguous reference')
+                            elif generated.get('status') == 'needs_clarification':
+                                canonical = validate_answer(generated, {c['citation_id']: c for c in packet.get('citations', [])}).clarification_question
+                            else:
+                                verdict = QualityVerdict.model_validate(packet['quality_check']['verdict'])
+                                if not verdict.critical_context_missing:
+                                    raise ValueError('No missing-context verdict')
+                                canonical = verdict.clarification_question or 'Which transaction facts or date should this explanation apply to?'
+                            if canonical != text:
+                                raise ValueError('Clarification mismatch')
+                        except Exception:
+                            text = None
+                    if action == 'refusal' and text not in {
+                        "Answer verification is temporarily unavailable. Please try again later.",
+                        "I can help with GST research, but cannot bypass access rules or reveal private information.",
+                        "I don't have enough reliable material to answer this yet. Please add the relevant provision, notification number or transaction facts.",
+                        "I couldn't verify a reliable answer from the available material. Please add a specific provision, notification or more context."}:
+                        text = None
+                    if not isinstance(text, str) or not text.strip():
+                        action = None
+                    else:
+                        validate_public_text(text)
+                        now = self.clock()
+                        status = {'conversation': 'approved', 'clarification': 'clarification_required', 'refusal': 'refused'}[action]
+                        db.execute("""UPDATE queries SET status=?,private_packet=?,draft_text=?,answer_text=?,public_message=?,
+                            citations='[]',approval_kind=?,approved_at=?,expires_at=?,revision=revision+1,updated_at=? WHERE id=?""",
+                            (status, json.dumps(packet), draft_text, text if action == 'conversation' else None,
+                             None if action == 'conversation' else text, 'automatic' if action == 'conversation' else 'automatic_'+action,
+                             now if action == 'conversation' else None, now+self.retention_seconds, now, job['id']))
+                        return True
+            automatic_citations = None
+            if packet.get("delivery", {}).get("action") == "automatic":
+                try:
+                    from .generation import validate_answer, render_answer
+                    from .quality import POLICY_VERSION, checked_verdict, risk_reasons
+                    from .benchmark import allowed
+                    available = {c["citation_id"]: c for c in packet.get("citations", [])}
+                    generated = validate_answer(packet["generated_answer"], available)
+                    quality = packet.get("quality_check", {})
+                    if (packet["delivery"].get("policy") != POLICY_VERSION or quality.get("policy") != POLICY_VERSION
+                            or quality.get("status") != "passed" or risk_reasons(row["question"], packet)
+                            or checked_verdict(packet["generated_answer"], quality.get("verdict", {}))
+                            or not draft_text or render_answer(generated) != draft_text):
+                        raise ValueError("Automatic release prerequisites failed")
+                    ids = list(dict.fromkeys(e.citation_id for claim in generated.book_explanation + generated.latest_notification
+                                             + generated.practical_effect for e in claim.evidence))
+                    for cid in ids:
+                        c = available[cid]
+                        if (not allowed(c, row["current_plan"]) or not c.get("pages")
+                                or any(type(p) is not int or p < 1 for p in c["pages"])):
+                            raise ValueError("Automatic citation not permitted")
+                    validate_public_text(draft_text)
+                    automatic_citations = [{k: available[cid][k] for k in ["citation_id", "source_name", "source_type", "pages"]}
+                                           for cid in ids]
+                except Exception:
+                    packet["delivery"]["action"] = "review"
+                    packet.setdefault("review_reasons", []).append("automatic_release_validation_failed")
+                    packet.setdefault("generation_details", {})["automatic_approval"] = False
+            if automatic_citations:
+                now = self.clock()
+                packet["delivery"].update(actor="system", released_at=now)
+                db.execute("""UPDATE queries SET status='approved',private_packet=?,draft_text=?,answer_text=?,citations=?,
+                    approval_kind='automatic',approved_at=?,expires_at=?,revision=revision+1,updated_at=? WHERE id=?""",
+                    (json.dumps(packet), draft_text, draft_text, json.dumps(automatic_citations), now,
+                     now + self.retention_seconds, now, job["id"]))
+                return True
             status = "clarification_required" if packet["status"] == "clarification_required" else "pending_review"
             db.execute("UPDATE queries SET status=?,private_packet=?,draft_text=?,public_message=?,revision=revision+1,updated_at=? WHERE id=?",
                        (status, json.dumps(packet), draft_text, packet.get("public_message"), self.clock(), job["id"]))

@@ -1,0 +1,12 @@
+[
+  {
+    "id": "synthetic-registration-example",
+    "status": "approved",
+    "annotation_status": "synthetic_transport_smoke_not_gst_benchmark",
+    "user_input": "In the fictional software example, which fields does a registration record contain?",
+    "response": "In this fictional example, a registration record contains a plan and an effective date.",
+    "retrieved_contexts": [
+      "Fictional software fixture: a registration record contains a plan and an effective date. This fixture describes no real person, company, book or legal requirement."
+    ]
+  }
+]

@@ -142,7 +142,15 @@ uv run python scripts/benchmark_pinecone.py
 
 The last command intentionally includes strict numerical parity, so the recorded run exits 1 for score differences despite matching result sets/evidence. Inspect the individual metrics; do not describe it as an all-green benchmark. New runs create timestamped reports. Live commands may consume provider quota; the unit suite uses synthetic vectors and no network.
 
-To switch back without deleting the Pinecone index, set `GST_RETRIEVER=bm25` or `jina` and restart. Startup of Pinecone retrieval verifies the expected snapshot; an unavailable or incomplete index produces a review-required failure. There is no silent fallback.
+To switch back without deleting the Pinecone index, set `GST_RETRIEVER=bm25` or `jina` and restart. Startup checks index readiness and compatibility with one describe request in the healthy case. Full vector and metadata checks run after indexing and during publication. Run `./scripts/check-apis.ps1 -FullPinecone` to check all expected IDs and metadata on demand.
+
+### December 2026 startup audit
+
+- A full readback took 119 seconds for 2,185 expected records across 46 calls. The revised retrieval service initialized in 3.73 seconds including local work with one Pinecone request. These are individual observations with different scopes, not end-to-end answer latency.
+- The live ICAI namespace contained four versions of the same 15 chunks from Supply pages 70-79. Only 15 matched the active snapshot. The [eight staged chapters](../output/ICAI_stage.md) are separate from the live index.
+- Plus performed two searches and returned ICAI passages on a composite supply question. Pro performed three and returned both ICAI and firm passages. This FastAPI smoke test disabled generation and used temporary users.
+- Reads retry timeouts, connection failures and selected transient HTTP statuses twice with 0.5 and 1 second delays. Authentication errors, HTTP 429, TLS certificate failures and writes are not retried. Diagnostics omit request bodies and keys.
+- Each search still filters by corpus and model and validates returned IDs, metadata and plan access. An unexpectedly empty namespace fails closed. Partial loss of vectors outside the returned matches can go undetected until a full check.
 
 ## Interview answers you can defend
 

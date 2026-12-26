@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowRight, ArrowUpRight, FileCheck2, FileText, RefreshCw, ShieldCheck, UploadCloud } from 'lucide-react';
-import { errorMessage } from './api';
+import { errorMessage, uploadLimit } from './api';
 import { OpsStatus } from './AdminIngestion';
 import { SOURCE_LABELS, dateLabel } from './helpers';
 import { Busy, Empty, ErrorNotice, Modal, PageHeading, useUnsavedChanges } from './ui';
@@ -10,6 +10,7 @@ export function UploadDesk({ client, initialTarget, onPdf, onNotification, onPub
   client: Client; initialTarget?: string | null; onPdf: (id: string, page: number) => void;
   onNotification: (id: string) => void; onPublications: () => void; onDirtyChange: (dirty: boolean) => void;
 }) {
+  const limit = uploadLimit();
   const [sources, setSources] = useState<Source[]>([]); const [rows, setRows] = useState<UploadedSource[]>([]);
   const [target, setTarget] = useState(initialTarget || ''); const [kind, setKind] = useState<SourceType>('icai_book');
   const [title, setTitle] = useState(''); const [file, setFile] = useState<File | null>(null);
@@ -64,13 +65,13 @@ export function UploadDesk({ client, initialTarget, onPdf, onNotification, onPub
       <fieldset disabled={busy} className="ops-form-fields"><label>Document operation<select value={target} onChange={(e) => chooseTarget(e.target.value)}><option value="">Add a new document</option>{sources.filter((s) => !s.archived).map((s) => <option key={s.document_id} value={s.document_id}>Replace: {s.name}</option>)}</select></label>
         {target && <div className="info-notice"><ShieldCheck size={18} /><span>The current PDF stays active until a verified replacement is activated. Its old PDF and citation identity are retained.</span></div>}
         <label>PDF source type<select value={kind} disabled={Boolean(target)} onChange={(e) => setKind(e.target.value as SourceType)}><option value="icai_book">ICAI book · Plus & Pro</option><option value="firm_book">Firm book · Pro only</option><option value="notification">GST notification · Plus & Pro</option></select></label>
-        <label className="upload-file-field"><FileText size={28} strokeWidth={1.4} /><strong>Choose the original PDF</strong><span>25 MB maximum · 1–500 pages</span><input ref={input} type="file" accept="application/pdf,.pdf" aria-label="PDF file" required onChange={(e) => {
+        <label className="upload-file-field"><FileText size={28} strokeWidth={1.4} /><strong>Choose the original PDF</strong><span>{limit.label} maximum · 1–500 pages</span><input ref={input} type="file" accept="application/pdf,.pdf" aria-label="PDF file" required onChange={(e) => {
           const next = e.target.files?.[0] || null; setError('');
-          if (next && (next.size > 25 * 1024 * 1024 || !next.size || !next.name.toLowerCase().endsWith('.pdf'))) { setFile(null); e.target.value = ''; setError('Choose a non-empty .pdf file no larger than 25 MB.'); return; }
+          if (next && (next.size > limit.bytes || !next.size || !next.name.toLowerCase().endsWith('.pdf'))) { setFile(null); e.target.value = ''; setError(`Choose a non-empty .pdf file no larger than ${limit.label}.`); return; }
           setFile(next); if (next && !title) setTitle(next.name.replace(/\.pdf$/i, '').slice(0, 160));
         }} />{file && <span>{file.name} · {(file.size / 1024 / 1024).toFixed(2)} MB</span>}</label>
         <label>Display title<input value={title} onChange={(e) => setTitle(e.target.value)} required minLength={3} maxLength={160} placeholder="Name and edition for the source library" /></label>
-        {kind === 'notification' && <fieldset className="anchor-fields"><legend>Notification identity · checked against quotes later</legend><label>Notification series<select required value={series} onChange={(e) => setSeries(e.target.value)}><option value="">Choose series</option><option value="central_tax">Central Tax</option><option value="central_tax_rate">Central Tax (Rate)</option></select></label><div className="ops-date-grid"><label>Notification number<input type="number" min={1} max={999} required value={number} onChange={(e) => setNumber(e.target.value)} /></label><label>Notification year<input type="number" min={2000} max={2099} required value={year} onChange={(e) => setYear(e.target.value)} /></label></div><p className="small muted">Do not infer identity or effective dates from the filename. Corrigenda/complex effects need separate policy.</p></fieldset>}
+        {kind === 'notification' && <fieldset className="anchor-fields"><legend>Notification identity · checked against quotes later</legend><label>Notification series<select required value={series} onChange={(e) => setSeries(e.target.value)}><option value="">Choose series</option><option value="central_tax">Central Tax</option><option value="central_tax_rate">Central Tax (Rate)</option><option value="integrated_tax_rate">Integrated Tax (Rate)</option><option value="union_territory_tax_rate">Union Territory Tax (Rate)</option></select></label><div className="ops-date-grid"><label>Notification number<input type="number" min={1} max={999} required value={number} onChange={(e) => setNumber(e.target.value)} /></label><label>Notification year<input type="number" min={2000} max={2099} required value={year} onChange={(e) => setYear(e.target.value)} /></label></div><p className="small muted">Do not infer identity or effective dates from the filename. Corrigenda/complex effects need separate policy.</p></fieldset>}
         <p className="small muted">Text PDFs only for this version. Encrypted, active-content and oversized PDFs are rejected. No OCR, provider calls or automatic approval during upload.</p>
       </fieldset><button className="button primary" disabled={!file || busy}><UploadCloud size={17} />{busy ? 'Working privately…' : target ? 'Upload replacement privately' : 'Upload to private staging'}</button>
       <p className="small muted">SHA-256 binds the reservation to these exact bytes. Retrying the same file/settings reuses its reservation.</p>

@@ -8,6 +8,8 @@ import time
 
 import jwt
 from pwdlib import PasswordHash
+from .hybrid import RETRIEVERS
+from .guardrails import NVIDIA_MODEL, NVIDIA_POLICY_MODEL
 
 PASSWORDS = PasswordHash.recommended()
 
@@ -31,14 +33,37 @@ class Settings:
     notification_sync_max_documents: int = 2
     notification_sync_since_year: int = 2025
     upload_worker_enabled: bool = False
+    reranker: str = "off"
+    reranker_model: str = "jina-reranker-v3.5"
+    nemo_enabled: bool = False
+    langfuse_enabled: bool = False
+    langfuse_capture_chat_io: bool = False
+    langfuse_capture_stage_io: bool = False
+    nemo_nvidia_shadow: bool = False
+    nvidia_api_key: str | None = field(default=None, repr=False)
+    nemo_nvidia_model: str = NVIDIA_MODEL
+    nemo_lightning_primary: bool = False
+    indierouter_key: str | None = field(default=None, repr=False)
+    indierouter_model: str = "glm-5.3-flash"
+    indierouter_allow_firm_content: bool = False
+    indierouter_max_output_tokens: int = 4096
 
     def __post_init__(self):
         if len(self.jwt_secret.encode()) < 32:
             raise ValueError("GST_JWT_SECRET must contain at least 32 bytes")
-        if self.retriever not in {"bm25", "jina", "pinecone"}:
-            raise ValueError("GST_RETRIEVER must be bm25, jina, or pinecone")
-        if self.generation not in {"gemini", "off"}:
-            raise ValueError("GST_GENERATION must be gemini or off")
+        if self.retriever not in RETRIEVERS:
+            raise ValueError("GST_RETRIEVER must be bm25, jina, pinecone, hybrid, or hybrid_jina")
+        if self.generation not in {"gemini", "indierouter", "off"}:
+            raise ValueError("GST_GENERATION must be indierouter, gemini or off")
+        import re
+        if not re.fullmatch(r"glm-[a-z0-9.-]{1,64}", self.indierouter_model):
+            raise ValueError("INDIEROUTER_MODEL must be a plain GLM model ID")
+        if not 256 <= self.indierouter_max_output_tokens <= 32768:
+            raise ValueError("INDIEROUTER_MAX_OUTPUT_TOKENS must be between 256 and 32768")
+        if self.reranker not in {"off", "jina"}:
+            raise ValueError("GST_RERANKER must be off or jina")
+        if self.nemo_nvidia_model not in {NVIDIA_MODEL, NVIDIA_POLICY_MODEL}:
+            raise ValueError("GST_NEMO_NVIDIA_MODEL must be a supported NVIDIA model ID")
         import re
         if self.notification_sync_secret is not None:
             if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", self.notification_sync_secret):
@@ -56,8 +81,14 @@ class Settings:
     @classmethod
     def local(cls):
         from dotenv import load_dotenv
-        root = Path(__file__).resolve().parents[2]
-        load_dotenv(root / ".env", override=False)
+        project_root = Path(__file__).resolve().parents[2]
+        load_dotenv(project_root / ".env", override=False)
+        # An isolated local-services check must not start another queue owner
+        # against the normal demo database. This path does not imply durability.
+        configured_root = os.environ.get("GST_STORAGE_ROOT")
+        if configured_root and not Path(configured_root).is_absolute():
+            raise ValueError("GST_STORAGE_ROOT must be an absolute path")
+        root = Path(configured_root).resolve() if configured_root else project_root
         secret = os.environ.get("GST_JWT_SECRET")
         if not secret:
             path = root / "data/app/jwt.key"
@@ -80,7 +111,21 @@ class Settings:
                    notification_sync_max_pages=int(os.environ.get("GST_NOTIFICATION_SYNC_MAX_PAGES", "1")),
                    notification_sync_max_documents=int(os.environ.get("GST_NOTIFICATION_SYNC_MAX_DOCUMENTS", "2")),
                    notification_sync_since_year=int(os.environ.get("GST_NOTIFICATION_SYNC_SINCE_YEAR", "2025")),
-                   upload_worker_enabled=os.environ.get("GST_UPLOAD_WORKER_ENABLED", "true").lower() == "true")
+                   upload_worker_enabled=os.environ.get("GST_UPLOAD_WORKER_ENABLED", "true").lower() == "true",
+                   reranker=os.environ.get("GST_RERANKER", "jina"),
+                   reranker_model=os.environ.get("JINA_RERANKER_MODEL", "jina-reranker-v3.5"),
+                   nemo_enabled=os.environ.get('GST_NEMO_ENABLED', 'true').lower() == 'true',
+                   langfuse_enabled=os.environ.get('GST_LANGFUSE_ENABLED', 'true').lower() == 'true',
+                   langfuse_capture_chat_io=os.environ.get('GST_LANGFUSE_CAPTURE_CHAT_IO', 'false').lower() == 'true',
+                   langfuse_capture_stage_io=os.environ.get('GST_LANGFUSE_CAPTURE_STAGE_IO', 'false').lower() == 'true',
+                   nemo_nvidia_shadow=os.environ.get('GST_NEMO_NVIDIA_SHADOW', 'false').lower() == 'true',
+                   nvidia_api_key=os.environ.get('NVIDIA_API_KEY', '').strip() or None,
+                   nemo_nvidia_model=os.environ.get('GST_NEMO_NVIDIA_MODEL', NVIDIA_MODEL),
+                   nemo_lightning_primary=os.environ.get('GST_NEMO_LIGHTNING_PRIMARY', 'true').lower() == 'true',
+                   indierouter_key=os.environ.get('INDIEROUTER_API_KEY', '').strip() or None,
+                   indierouter_model=os.environ.get('INDIEROUTER_MODEL', 'glm-5.3-flash'),
+                   indierouter_allow_firm_content=os.environ.get('INDIEROUTER_ALLOW_FIRM_CONTENT', 'false').lower() == 'true',
+                   indierouter_max_output_tokens=int(os.environ.get('INDIEROUTER_MAX_OUTPUT_TOKENS', '4096')))
 
 
 def issue_token(user, settings):

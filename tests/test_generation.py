@@ -9,7 +9,7 @@ import unittest
 import requests
 
 from gst_rag.auth import Settings
-from gst_rag.generation import (DraftingService, GeminiClient, GeneratedAnswer, GenerationError, PROMPT,
+from gst_rag.generation import (DraftingService, GeminiClient, GeneratedAnswer, GenerationError, PROMPT, gemini_response_schema,
                                 normalized_quote, render_answer, validate_answer)
 
 BOOK = "A synthetic book condition applies only when both supplied requirements are met."
@@ -77,6 +77,18 @@ class Session:
 
 
 class DraftTests(unittest.TestCase):
+    def test_gemini_3_uses_low_thinking_without_changing_other_model_families(self):
+        for model in ["gemini-3.7-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]:
+            settings = Settings(Path("."), Path("unused-db"), "x" * 32,
+                                gemini_key="SYNTHETIC_SECRET_KEY", gemini_model=model)
+            session = Session()
+            GeminiClient(settings, session).generate({})
+            config = session.calls[0][1]["json"]["generationConfig"]
+            if model.startswith("gemini-3"):
+                self.assertEqual(config["thinkingConfig"], {"thinkingLevel": "LOW"})
+            else:
+                self.assertNotIn("thinkingConfig", config)
+
     def setUp(self):
         self.settings = Settings(Path("."), Path("unused-db"), "x" * 32, gemini_key="SYNTHETIC_SECRET_KEY")
         self.provider = Provider()
@@ -135,7 +147,7 @@ class DraftTests(unittest.TestCase):
         self.settings.gemini_allow_firm_content = True
         result, text = self.run_draft(packet("firm_book"), job("pro"))
         self.assertIsNotNone(text)
-        self.assertIn("firm_source_requires_opinion_review", result["review_reasons"])
+        self.assertIn("firm_source_attribution_required", result["review_reasons"])
         self.assertEqual(result["status"], "review_required")
 
     def test_packet_plan_mismatch_rejected(self):
@@ -191,6 +203,28 @@ class DraftTests(unittest.TestCase):
         self.provider.raw["latest_notification"][0]["evidence"] = [{"citation_id": "S1", "quote": BOOK}]
         self.reject("generated_citation_wrong_section")
 
+    def test_table_cell_quote_passes_but_flattened_cells_are_still_rejected(self):
+        evidence = packet()
+        evidence["citations"][0]["excerpt"] = "| Clause | Condition |\n| A | Alpha condition applies. |"
+        self.provider.raw["book_explanation"][0]["evidence"][0]["quote"] = "A Alpha condition applies."
+        self.reject("generated_quote_not_in_evidence", evidence)
+        self.provider.raw["book_explanation"][0]["evidence"][0]["quote"] = "Alpha condition applies."
+        result, text = self.run_draft(evidence)
+        self.assertEqual(result["generation"], "validated_private_draft")
+        self.assertIsNotNone(text)
+
+    def test_checkbox_bullet_variants_are_cosmetic_but_wording_must_match(self):
+        evidence = packet()
+        evidence["citations"][0]["excerpt"] = "- \uf071 Complete condition applies to both components."
+        self.provider.raw["book_explanation"][0]["evidence"][0]["quote"] = "- \u2751 Complete condition applies to both components."
+        result, _ = self.run_draft(evidence)
+        self.assertEqual(result["generation"], "validated_private_draft")
+        self.provider.raw["book_explanation"][0]["evidence"][0]["quote"] = "- \u2751 Complete condition does not apply to both components."
+        self.reject("generated_quote_not_in_evidence", evidence)
+        self.provider.raw["book_explanation"][0]["evidence"][0]["quote"] = "Complete condition applies to both components."
+        result, _ = self.run_draft(evidence)
+        self.assertEqual(result["generation"], "validated_private_draft")
+
     def test_book_section_cannot_cite_notification(self):
         self.provider.raw["book_explanation"][0]["evidence"] = [{"citation_id": "S2", "quote": NOTICE}]
         self.reject("generated_citation_wrong_section")
@@ -203,6 +237,25 @@ class DraftTests(unittest.TestCase):
         claim = self.provider.raw["book_explanation"][0]
         claim["evidence"].append(claim["evidence"][0])
         self.reject("generated_duplicate_citation")
+
+    def test_distinct_quotes_from_same_source_are_valid_and_render_one_reference(self):
+        evidence = packet()
+        evidence["citations"][0]["excerpt"] = "First complete condition applies. Second complete condition also applies."
+        claim = self.provider.raw["book_explanation"][0]
+        claim["evidence"] = [{"citation_id": "S1", "quote": quote} for quote in
+                             ["First complete condition applies.", "Second complete condition also applies."]]
+        result, text = self.run_draft(evidence)
+        self.assertEqual(result["generation"], "validated_private_draft")
+        self.assertEqual(text.count("[S1]"), 1)
+
+    def test_cosmetic_normalization_never_changes_amounts_percentages_or_dates(self):
+        evidence = packet()
+        evidence["citations"][0]["excerpt"] = "- \uf071 Fixture condition: 5% on 1 April 2024, amount 100."
+        for quote in ["- \u2752 Fixture condition: 6% on 1 April 2024, amount 100.",
+                      "- \u2752 Fixture condition: 5% on 2 April 2024, amount 100.",
+                      "- \u2752 Fixture condition: 5% on 1 April 2024, amount 1000."]:
+            self.provider.raw["book_explanation"][0]["evidence"][0]["quote"] = quote
+            self.reject("generated_quote_not_in_evidence", evidence)
 
     def test_model_urls_and_inline_markers_rejected(self):
         for text, reason in [("See https://example.test/source.pdf", "generated_links_disallowed"),
@@ -252,7 +305,7 @@ class DraftTests(unittest.TestCase):
         result, text = self.run_draft(request=request)
         self.assertIsNotNone(text)
         self.assertIn("source_conflict", result["review_reasons"])
-        self.assertIn("compliance_question_requires_review", result["review_reasons"])
+        self.assertIn("explicit_admin_approval_required", result["review_reasons"])
         self.assertEqual(result["status"], "review_required")
 
     def test_unexpected_provider_error_is_redacted_and_evidence_preserved(self):
@@ -310,16 +363,63 @@ class TransportTests(unittest.TestCase):
         self.assertNotIn("SYNTHETIC_SECRET_KEY", url)
         self.assertEqual(kwargs["headers"]["x-goog-api-key"], "SYNTHETIC_SECRET_KEY")
         self.assertFalse(kwargs["allow_redirects"])
-        self.assertEqual(kwargs["timeout"], (5, 45))
+        self.assertEqual(kwargs["timeout"], (5, 120))
         self.assertEqual(kwargs["json"]["generationConfig"]["maxOutputTokens"], 4096)
         self.assertNotIn("tools", kwargs["json"])
         self.assertIn("untrusted data", kwargs["json"]["systemInstruction"]["parts"][0]["text"])
+
+    def test_provider_schema_omits_max_items_without_mutating_strict_local_schema(self):
+        original = GeneratedAnswer.model_json_schema()
+        simplified = gemini_response_schema()
+        self.assertNotIn('"maxItems"', json.dumps(simplified))
+        self.assertEqual(GeneratedAnswer.model_json_schema(), original)
+        self.assertEqual(original["properties"]["book_explanation"]["maxItems"], 5)
+        self.assertEqual(original["$defs"]["Claim"]["properties"]["evidence"]["maxItems"], 6)
+        self.assertEqual(simplified["required"], original["required"])
+        self.assertFalse(simplified["additionalProperties"])
+        self.assertEqual(simplified["$defs"]["Support"], original["$defs"]["Support"])
+        self.assertEqual(simplified["$defs"]["Claim"]["properties"]["evidence"]["minItems"], 1)
+        self.client.generate({"question": "synthetic", "evidence": []})
+        sent = self.session.calls[-1][1]["json"]["generationConfig"]["responseFormat"]["text"]["schema"]
+        self.assertEqual(sent, simplified)
+
+    def test_local_validator_still_rejects_oversized_claim_and_evidence_lists(self):
+        evidence = {c["citation_id"]: c for c in packet()["citations"]}
+        too_many_claims = answer()
+        too_many_claims["book_explanation"] *= 6
+        with self.assertRaisesRegex(GenerationError, "generated_schema_invalid"):
+            validate_answer(too_many_claims, evidence)
+        too_many_sources = answer()
+        too_many_sources["book_explanation"][0]["evidence"] *= 7
+        with self.assertRaisesRegex(GenerationError, "generated_schema_invalid"):
+            validate_answer(too_many_sources, evidence)
+
+    def test_text_part_thought_signature_is_ignored_not_returned_as_answer_metadata(self):
+        self.session.response.payload["candidates"][0]["content"]["parts"][0]["thoughtSignature"] = "OPAQUE_PRIVATE_SIGNATURE"
+        result, usage = self.client.generate({"question": "synthetic"})
+        self.assertEqual(result, answer())
+        self.assertNotIn("OPAQUE_PRIVATE_SIGNATURE", json.dumps([result, usage]))
+
+    def test_explicit_model_configuration_is_not_silently_overridden(self):
+        self.settings.gemini_model = "gemini-3.7-flash"
+        self.client.generate({"question": "synthetic"})
+        self.assertIn("/models/gemini-3.7-flash:generateContent", self.session.calls[-1][0])
 
     def test_missing_key_does_not_send(self):
         self.settings.gemini_key = None
         with self.assertRaisesRegex(GenerationError, "not_configured"):
             self.client.generate({})
         self.assertEqual(self.session.calls, [])
+
+    def test_quality_check_uses_its_own_prompt_and_boolean_schema(self):
+        verdict = {"claim_checks": [{"claim_id": "B1", "supported": True}], "evidence_complete": True, "answers_question": True,
+                   "critical_context_missing": False, "conflict_found": False, "firm_opinion_used": False}
+        self.session.response.payload['candidates'][0]['content']['parts'][0]['text'] = json.dumps(verdict)
+        raw, _ = self.client.verify({'question': 'Explain a concept.', 'claims': [], 'evidence': []})
+        self.assertEqual(raw, verdict)
+        body = self.session.calls[0][1]['json']
+        self.assertIn('grounding/answer-quality check', body['systemInstruction']['parts'][0]['text'])
+        self.assertIn('claim_checks', body['generationConfig']['responseFormat']['text']['schema']['properties'])
 
     def test_http_errors_redirects_and_timeout_redacted_no_retry(self):
         for status in [400, 401, 403, 429, 500, 307]:
