@@ -71,7 +71,7 @@ describe('Reference-inspired research redesign', () => {
     expect(screen.getByRole('textbox', { name: 'GST question' })).toHaveValue('Which exceptions should I check?');
     expect(screen.getByRole('textbox', { name: 'GST question' })).toHaveFocus(); expect(submit).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Send question' }));
-    expect(await screen.findByText('Awaiting admin review')).toBeInTheDocument();
+    expect(within(await screen.findByRole('status')).getByRole('heading', { name: 'Awaiting admin review' })).toBeInTheDocument();
     expect(submit).toHaveBeenCalledWith({ question: 'Which exceptions should I check?', parent_query_id: 'sample-approved' });
     expect(screen.queryByRole('region', { name: 'Follow-up ideas' })).not.toBeInTheDocument();
   });
@@ -114,7 +114,7 @@ describe('Reference-inspired research redesign', () => {
     const user = await home(client);
     await user.type(screen.getByRole('textbox', { name: 'GST question' }), 'Explain composite supply.');
     await user.click(screen.getByRole('button', { name: 'Send question' }));
-    expect(await screen.findByText('Awaiting admin review')).toBeInTheDocument();
+    expect(within(await screen.findByRole('status')).getByRole('heading', { name: 'Awaiting admin review' })).toBeInTheDocument();
     expect(submit).toHaveBeenCalledWith({ question: 'Explain composite supply.' });
     const row = (await client.queries())[0];
     expect(row.as_of).toBeNull(); expect(row.topic_ids).toEqual([]);
@@ -125,7 +125,7 @@ describe('Reference-inspired research redesign', () => {
     await user.click(screen.getByRole('button', { name: /How should I distinguish composite and mixed supplies/ }));
     await user.type(screen.getByRole('textbox', { name: 'GST question' }), 'What additional facts matter?');
     await user.click(screen.getByRole('button', { name: 'Send question' }));
-    expect(await screen.findByText('Awaiting admin review')).toBeInTheDocument();
+    expect(within(await screen.findByRole('status')).getByRole('heading', { name: 'Awaiting admin review' })).toBeInTheDocument();
     expect(submit).toHaveBeenCalledWith({ question: 'What additional facts matter?', parent_query_id: 'sample-approved' });
     expect(document.querySelector('input[type="date"]')).toBeNull();
     expect(screen.queryByRole('combobox', { name: 'Topic' })).not.toBeInTheDocument();

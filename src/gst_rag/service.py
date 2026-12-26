@@ -146,7 +146,8 @@ class RetrievalService:
                     span.detail(output={'vectors': 1, 'dimensions': len(query)})
                 timings["embedding_seconds"] = round(time.monotonic() - embedding_started, 3)
                 search_started = time.monotonic()
-                with stage('pinecone.search', 'retriever', metadata={'plan': plan}) as span:
+                with stage('local.search' if self.mode in {'local', 'hybrid_local'} else 'pinecone.search',
+                           'retriever', metadata={'plan': plan}) as span:
                     top_k = CANDIDATE_LIMIT if self.mode in HYBRID_MODES else 10
                     span.detail(input={'query': question, 'similarity': 'cosine', 'top_k_per_namespace': top_k,
                                        'namespaces': namespaces_for(plan)})

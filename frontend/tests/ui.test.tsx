@@ -54,7 +54,7 @@ describe('User workspace', () => {
   it('submits a follow-up into its existing conversation and hides the new draft', async () => {
     const user = await preview(); await user.type(screen.getByRole('textbox', { name: 'GST question' }), 'What additional facts should I provide?');
     await user.click(screen.getByRole('button', { name: 'Send question' }));
-    await screen.findByText('What additional facts should I provide?'); expect(screen.getByText('Awaiting admin review')).toBeInTheDocument();
+    await screen.findByText('What additional facts should I provide?'); expect(within(screen.getByRole('status')).getByRole('heading', { name: 'Awaiting admin review' })).toBeInTheDocument();
     expect(screen.getByText(/Sample question saved/)).toBeInTheDocument(); expect(screen.queryByText('Illustrative source excerpt for the interface preview. No actual PDF or legal claim is supplied.')).not.toBeInTheDocument();
   });
   it('starts a fresh question without leaking previous answer text into the composer', async () => {

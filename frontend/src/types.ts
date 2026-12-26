@@ -99,6 +99,7 @@ export interface Client {
   health(): Promise<Health>;
   notifications(): Promise<PublishedNotification[]>;
   queries(): Promise<Query[]>;
+  watchQueries?(callback: (rows: Query[]) => void, onError?: (error: unknown) => void): () => void;
   submit(data: Question): Promise<Query>;
   reviews(scope?: 'pending' | 'all'): Promise<AdminQuery[]>;
   review(id: string): Promise<AdminQuery>;

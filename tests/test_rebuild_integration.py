@@ -11,6 +11,41 @@ from gst_rag.deadlines import model_budget, request_timeout
 
 
 class RebuildTests(unittest.TestCase):
+    def test_normal_factory_selects_pool_and_keeps_drafts_private(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from gst_rag.api import create_app
+        from gst_rag.auth import issue_token
+        from gst_rag.worker_pool import WorkerPool
+        class Retrieval:
+            def retrieve(self, question, topics, as_of, plan):
+                return {'status': 'review_required', 'citations': [], 'plan_used': plan,
+                        'review_reasons': ['synthetic_review'], 'history_used_as_evidence': False}
+        class Drafter:
+            def configuration_status(self): return 'synthetic'
+            def draft(self, job, packet):
+                packet['delivery'] = {'action': 'review'}
+                return packet, 'PRIVATE DRAFT'
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            settings = Settings(root, root/'db', 'x'*32, worker_enabled=False,
+                                worker_concurrency=2, nemo_enabled=False)
+            store = Store(settings.db_path)
+            with patch('gst_rag.api.RetrievalService', side_effect=lambda s: Retrieval()), \
+                 patch('gst_rag.api.DraftingService', side_effect=lambda s: Drafter()):
+                app = create_app(settings, store)
+            self.assertIsInstance(app.state.worker, WorkerPool)
+            with TestClient(app) as client:
+                for plan in ('plus', 'pro'):
+                    u = store.create_user(plan, 'hash', plan=plan)
+                    headers = {'Authorization': 'Bearer ' + issue_token(u, settings)}
+                    row = client.post('/queries', headers=headers, json={'question': 'What is GST?'}).json()
+                    self.assertTrue(app.state.worker.run_once())
+                    result = client.get('/queries/'+row['id'], headers=headers).json()
+                    self.assertEqual(result['status'], 'pending_review')
+                    self.assertIsNone(result['answer'])
+                    self.assertNotIn('PRIVATE DRAFT', str(result))
+
     def test_queue_owner_rejects_second_process_handle(self):
         from gst_rag.process_owner import QueueOwner
         with tempfile.TemporaryDirectory() as d:

@@ -111,15 +111,17 @@ function ResearchContext({ user, health }: { user: User; health: Health | null }
   </aside>;
 }
 
-function Composer({ client, parent, onSent, initialQuestion = '' }: { client: Client; parent: Query | null; onSent: (query: Query) => void; initialQuestion?: string }) {
+function Composer({ client, parent, onSent, initialQuestion = '' }: { client: Client; parent: Query | null; onSent: (query: Query, startedAt: number) => void; initialQuestion?: string }) {
   const [question, setQuestion] = useState(initialQuestion);
   const questionInput = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { if (initialQuestion) questionInput.current?.focus(); }, []);
   const [busy, setBusy] = useState(false); const [error, setError] = useState('');
   async function submit(e: FormEvent) {
     e.preventDefault(); if (!question.trim() || busy) return;
+    const startedAt = performance.now();
+    performance.mark?.('bharatgst.submit.start', { startTime: startedAt });
     setBusy(true); setError('');
-    try { const row = await client.submit({ question: question.trim(), ...(parent ? { parent_query_id: parent.id } : {}) }); setQuestion(''); onSent(row); }
+    try { const row = await client.submit({ question: question.trim(), ...(parent ? { parent_query_id: parent.id } : {}) }); setQuestion(''); onSent(row, startedAt); }
     catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
   }
   return <div className="composer-wrap"><form className="composer" onSubmit={submit}><label className="sr-only" htmlFor="question">GST question</label>
@@ -278,6 +280,20 @@ function WorkspaceApp({ client, user, onUser, onLogout, onPreview, onRecruiter }
   const [starter, setStarter] = useState({ text: '', version: 0 });
   const [notifications, setNotifications] = useState<PublishedNotification[]>([]); const [notificationsLoading, setNotificationsLoading] = useState(true); const [notificationError, setNotificationError] = useState('');
   const alive = useRef(true);
+  const queryVersion = useRef(0);
+  const submittedAt = useRef(new Map<string, number>());
+  const [streamConnected, setStreamConnected] = useState(false);
+  useEffect(() => {
+    for (const row of rows) {
+      const start = submittedAt.current.get(row.id);
+      if (start === undefined || row.status !== 'approved') continue;
+      const end = performance.now();
+      // This effect observes a React commit. It does not establish when the browser painted.
+      performance.mark?.(`bharatgst.query.${row.id}.approved.commit`, { startTime: end });
+      performance.measure?.(`bharatgst.query.${row.id}.submit_to_approved.commit`, { start, end });
+      submittedAt.current.delete(row.id);
+    }
+  }, [rows]);
   const loadNotifications = useCallback(async () => {
     setNotificationsLoading(true);
     try { const list = await client.notifications(); if (alive.current) { setNotifications(list); setNotificationError(''); } }
@@ -286,14 +302,34 @@ function WorkspaceApp({ client, user, onUser, onLogout, onPreview, onRecruiter }
   }, [client]);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => { loadNotifications(); const timer = window.setInterval(loadNotifications, 30000); return () => clearInterval(timer); }, [loadNotifications]);
-  const pollMs = rows.some(row => ['queued', 'processing'].includes(row.status)) ? 2000 : rows.some(row => row.status === 'pending_review') ? 5000 : 15000;
+  const pollMs = streamConnected ? 15000 : rows.some(row => ['queued', 'processing'].includes(row.status)) ? 2000 : rows.some(row => row.status === 'pending_review') ? 5000 : 15000;
   const refreshUser = useCallback(() => { client.me().then((u) => { if (alive.current) onUser(u); }).catch(() => {}); }, [client, onUser]);
+  useEffect(() => {
+    let active = true;
+    setStreamConnected(false);
+    const stop = client.watchQueries?.((list) => {
+      if (!active) return;
+      queryVersion.current += 1;
+      setStreamConnected(true); setLoading(false); setError('');
+      // The stream sends the newest 100 rows. Retain older, paged history until the next full poll.
+      setRows(previous => list.length < 100 ? list : [...list, ...previous.filter(row =>
+        !list.some(item => item.id === row.id) && row.created_at <= list[list.length - 1].created_at)]);
+    }, () => { if (active) setStreamConnected(false); });
+    return () => { active = false; stop?.(); };
+  }, [client]);
   useEffect(() => {
     let active = true; let running = false;
     const load = async () => {
       if (running) return; running = true;
-      try { const list = await client.queries(); if (!active) return; setRows(list); setError('');
-      } catch (e) { if (active) setError(errorMessage(e)); } finally { running = false; if (active) setLoading(false); }
+      const version = queryVersion.current;
+      try { const list = await client.queries(); if (!active) return;
+        if (version !== queryVersion.current) {
+          setRows(previous => previous.length < 100 ? previous : [...previous, ...list.filter(row =>
+            !previous.some(item => item.id === row.id) && row.created_at <= previous[previous.length - 1].created_at)]);
+          return;
+        }
+        setRows(list); setError('');
+      } catch (e) { if (active && version === queryVersion.current) setError(errorMessage(e)); } finally { running = false; if (active) setLoading(false); }
     };
     load(); const timer = window.setInterval(load, pollMs);
     client.health().then((h) => { if (active) setHealth(h); }).catch(() => {});
@@ -339,7 +375,7 @@ function WorkspaceApp({ client, user, onUser, onLogout, onPreview, onRecruiter }
         {view === 'workspace' && <>{!thread && <ResearchHero />}
           {(loading || thread) && <div className="thread" aria-label="Conversation">{loading ? <Busy text="Loading your workspace…" /> : thread?.rows.map((q) => <QueryCard key={q.id} query={q} username={user.username} />)}</div>}
           {thread && parent?.status === 'approved' && Boolean(parent.answer) && <section className="followup-ideas" aria-label="Follow-up ideas"><h2>Continue your research</h2><div>{['Which exceptions should I check?', 'What additional facts matter?', 'How do the cited sources differ?'].map(text => <button key={text} onClick={() => setStarter(s => ({ text, version: s.version + 1 }))}>{text}<ArrowUpRight size={13} /></button>)}</div></section>}
-          <Composer key={`${selected || 'new-question'}:${starter.version}`} initialQuestion={starter.text} client={client} parent={parent} onSent={(q) => { setStarter(s => ({ ...s, text: '' })); setRows((list) => [q, ...list.filter((item) => item.id !== q.id)]); setSelected(q.conversation_id); }} />
+          <Composer key={`${selected || 'new-question'}:${starter.version}`} initialQuestion={starter.text} client={client} parent={parent} onSent={(q, startedAt) => { if (!alive.current) return; queryVersion.current += 1; submittedAt.current.set(q.id, startedAt); performance.mark?.(`bharatgst.query.${q.id}.submit.start`, { startTime: startedAt }); setStarter(s => ({ ...s, text: '' })); setRows((list) => list.some(item => item.id === q.id) ? [...list] : [q, ...list]); setSelected(q.conversation_id); }} />
           {!thread && <QuickStarts onPrompt={startPrompt} />}
         </>}
         {view === 'history' && <HistoryView rows={rows} onSelect={choose} />}

@@ -6,6 +6,30 @@ export class ApiError extends Error {
   constructor(public status: number, public code: string) { super(code); }
 }
 
+// Keep the progress boundary public even if a server accidentally includes private fields.
+function publicStreamRows(value: unknown): Query[] {
+  if (!Array.isArray(value)) throw new Error('invalid_query_stream_rows');
+  return value.map((row) => {
+    if (!row || typeof row !== 'object' ||
+        !['id', 'conversation_id', 'question', 'status', 'message', 'created_at', 'expires_at'].every(key => typeof row[key] === 'string') ||
+        ![row.parent_query_id, row.as_of, row.answer, row.approval_kind].every(item => item === null || typeof item === 'string') ||
+        !Array.isArray(row.topic_ids) || !row.topic_ids.every((item: unknown) => typeof item === 'string') || !Array.isArray(row.citations)) {
+      throw new Error('invalid_query_stream_rows');
+    }
+    const approved = row.status === 'approved';
+    const citations = approved ? row.citations.map((citation: Query['citations'][number]) => {
+      if (!citation || typeof citation.citation_id !== 'string' || typeof citation.source_name !== 'string' ||
+          !['icai_book', 'firm_book', 'notification'].includes(citation.source_type) ||
+          !Array.isArray(citation.pages) || !citation.pages.every(page => Number.isInteger(page) && page > 0)) throw new Error('invalid_query_stream_citations');
+      return { citation_id: citation.citation_id, source_name: citation.source_name, source_type: citation.source_type, pages: citation.pages };
+    }) : [];
+    return { id: row.id, conversation_id: row.conversation_id, parent_query_id: row.parent_query_id,
+      question: row.question, as_of: row.as_of, topic_ids: row.topic_ids, status: row.status, message: row.message,
+      answer: approved ? row.answer : null, citations, approval_kind: approved ? row.approval_kind : null,
+      created_at: row.created_at, expires_at: row.expires_at };
+  });
+}
+
 export function uploadLimit() {
   return import.meta.env.MODE === 'vercel'
     ? { bytes: 4_000_000, label: '4 MB' }
@@ -79,6 +103,7 @@ export function errorMessage(error: unknown): string {
 export class ApiClient implements Client {
   sample = false;
   private token = '';
+  private queryStreams = new Set<() => void>();
   // Public same-origin routing; internal runtime service bindings never enter the browser bundle.
   constructor(private base = import.meta.env.DEV || import.meta.env.MODE === 'vercel' ? '/api' : '', private expired: () => void = () => {}) {}
 
@@ -108,12 +133,12 @@ export class ApiClient implements Client {
 
   async login(username: string, password: string) {
     // Memory only: no token, credential or source content in web storage.
-    this.token = '';
+    this.logout();
     const result = await this.request<{ access_token: string }>('/auth/token', { method: 'POST', body: JSON.stringify({ username, password }) });
     this.token = result.access_token;
     try { return await this.me(); } catch (error) { this.logout(); throw error; }
   }
-  logout() { this.token = ''; }
+  logout() { this.token = ''; for (const stop of this.queryStreams) stop(); }
   me() { return this.request<User>('/me'); }
   health() { return this.request<Health>('/health'); }
   async notifications() {
@@ -131,6 +156,84 @@ export class ApiClient implements Client {
       rows.push(...page);
       if (page.length < 100) return rows;
     }
+  }
+  watchQueries(callback: (rows: Query[]) => void, onError?: (error: unknown) => void): () => void {
+    const tokenUsed = this.token;
+    let stopped = false;
+    let controller: AbortController | undefined;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 1000;
+    const current = () => !stopped && !!tokenUsed && tokenUsed === this.token;
+    const stop = () => {
+      stopped = true; clearTimeout(timer); controller?.abort();
+      void reader?.cancel().catch(() => {});
+      this.queryStreams.delete(stop);
+    };
+    this.queryStreams.add(stop);
+    const connect = async () => {
+      if (!current()) { stop(); return; }
+      controller = new AbortController();
+      try {
+        const response = await fetch(this.base + '/events/queries', {
+          headers: { Authorization: `Bearer ${tokenUsed}`, Accept: 'text/event-stream' },
+          signal: controller.signal, cache: 'no-store', credentials: 'omit',
+        });
+        if (!current()) { void response.body?.cancel().catch(() => {}); return; }
+        if (!response.ok) {
+          const error = new ApiError(response.status, response.status === 401 ? 'invalid_or_expired_credentials' : 'query_stream_failed');
+          if (response.status === 401) { this.logout(); this.expired(); return; }
+          if (response.status === 403 || response.status === 404 || response.status === 405) { stop(); onError?.(error); return; }
+          throw error;
+        }
+        if (!response.headers.get('Content-Type')?.toLowerCase().startsWith('text/event-stream') || !response.body) {
+          throw new ApiError(502, 'invalid_query_stream');
+        }
+        reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '', event = '', data: string[] = [];
+        const line = (value: string) => {
+          if (!value) {
+            if (event === 'queries' && data.length) {
+              const rows = publicStreamRows(JSON.parse(data.join('\n')));
+              if (current()) { delay = 1000; callback(rows); }
+            }
+            event = ''; data = []; return;
+          }
+          if (value.startsWith(':')) return;
+          const colon = value.indexOf(':');
+          const field = colon < 0 ? value : value.slice(0, colon);
+          const content = colon < 0 ? '' : value.slice(colon + 1).replace(/^ /, '');
+          if (field === 'event') event = content;
+          if (field === 'data') data.push(content);
+          // IDs are connection-local sequences; every reconnect receives a fresh snapshot.
+        };
+        while (current()) {
+          const { done, value } = await reader.read();
+          if (!current()) return;
+          if (done) throw new Error('query_stream_closed');
+          buffer += decoder.decode(value, { stream: true });
+          let end: number;
+          while ((end = buffer.search(/[\r\n]/)) >= 0) {
+            if (buffer[end] === '\r' && end === buffer.length - 1) break;
+            const width = buffer[end] === '\r' && buffer[end + 1] === '\n' ? 2 : 1;
+            const value = buffer.slice(0, end); buffer = buffer.slice(end + width); line(value);
+          }
+          if (buffer.length + data.reduce((size, part) => size + part.length, 0) > 8 * 1024 * 1024) throw new Error('query_stream_too_large');
+        }
+      } catch (error) {
+        if (current()) onError?.(error);
+      } finally {
+        controller.abort();
+        await reader?.cancel().catch(() => {}); reader = undefined;
+        if (current()) {
+          timer = setTimeout(() => { void connect(); }, delay);
+          delay = Math.min(delay * 2, 15000);
+        }
+      }
+    };
+    void connect();
+    return stop;
   }
   submit(data: Question) { return this.request<Query>('/queries', { method: 'POST', body: JSON.stringify(data) }); }
   async reviews(scope: 'pending' | 'all' = 'pending') {

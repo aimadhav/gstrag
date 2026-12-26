@@ -2,7 +2,7 @@
 
 ## Implemented
 
-Changes are limited to `frontend/src/api.ts`, `frontend/src/types.ts`, `frontend/src/App.tsx`, `frontend/tests/stream.test.ts`, this document, and the subsequently authorized semantic selector correction in `frontend/tests/ui.test.tsx`. Existing backend and other working-tree changes were preserved. No commit, push, deployment, production data changes, or dependency changes were performed.
+Changes are limited to `frontend/src/api.ts`, `frontend/src/types.ts`, `frontend/src/App.tsx`, `frontend/tests/stream.test.ts`, this document, and the subsequently authorized semantic selector corrections in `frontend/tests/ui.test.tsx` and `frontend/tests/redesign.test.tsx`. Existing backend and other working-tree changes were preserved. No commit, push, deployment, production data changes, or dependency changes were performed.
 
 `Client.watchQueries(callback, onError?)` is optional. `ApiClient` uses fetch against the fixed `/events/queries` route with an Authorization bearer header, omitted credentials, disabled caching, and AbortController cancellation. Tokens stay in memory and never enter URLs. Logout and a new login stop existing subscriptions.
 
@@ -31,9 +31,9 @@ The existing installed dependencies were used with the bundled Node runtime, bec
 - Focused Vitest `tests/stream.test.ts`: **16 passed**. Coverage includes bearer-only auth, byte fragmentation and UTF-8, comments/heartbeat, multiline frames, private field stripping, incomplete/malformed payloads, reconnect/backoff, HTTP auth/fallback statuses, logout and stale-login cleanup, normal App sign-in for Plus and Pro, public-only released answers, lack of admin/PDF access, polling cadence/fallback, stale-poll protection, retained older history, and commit timing marks.
 - Vitest `tests/ui.test.tsx --maxWorkers=1 --testTimeout=15000 --reporter=dot`: **28 passed** after scoping the pending-review assertion to the heading within the live status region. No application behavior changed for this selector correction.
 - Production and Vercel-mode builds: both passed after the timing changes (`vite build` and `vite build --mode vercel`, preceded by successful TypeScript checking).
-- Full frontend suite (`vitest run --maxWorkers=1 --testTimeout=15000 --reporter=dot`): **116 passed, 4 failed** in the completed serial run. This run loaded the older UI assertion before its correction; the subsequent isolated UI run passed all 28 tests. All initial timeout failures cleared in the serial run. The three remaining known failures are ambiguous text selectors in `tests/redesign.test.tsx` (lines 74, 117 and 128), outside the granted file ownership. The full-suite checkpoint is not green.
+- Full frontend suite (`vitest run --maxWorkers=1 --testTimeout=15000 --reporter=dot --silent`): **120 passed, 8 files passed, 0 failures**, duration 301.38 seconds. This final run includes all stream, UI and redesign corrections. The frontend test/build checkpoint is green.
 
-The first parallel full-suite attempt reported 109 passed and 10 failures: five default 5-second timeouts in admin/upload tests, four existing ambiguous text selectors matching both the pending badge and heading, and one incorrect selector in the new history test. The new selector was fixed. The focused suite then passed all 16 tests. The duplicate badge/heading text is also present in `HEAD:frontend/src/App.tsx`. The authorized UI test assertion was corrected semantically; production UI behavior was preserved.
+Earlier failures were resolved: the first parallel run reported five default 5-second timeouts in admin/upload tests, four existing ambiguous text selectors matching both the pending badge and heading, and one incorrect selector in the new history test. The history selector was fixed; the UI and three redesign assertions now target the heading within the live status region. The duplicate badge/heading text is also present in `HEAD:frontend/src/App.tsx`; production UI behavior was preserved. The serial run with a 15-second timeout cleared all timeouts and passed every test. This does not claim the original parallel/default-timeout invocation is green.
 
 Commands were run from `frontend/` using the bundled executable:
 
@@ -43,7 +43,7 @@ $gstNode = 'C:/Program Files/WindowsApps/OpenAI.CodexPrimaryRuntime.v26-1221-115
 & $gstNode node_modules/vite/bin/vite.js build
 & $gstNode node_modules/vite/bin/vite.js build --mode vercel
 & $gstNode node_modules/vitest/vitest.mjs run tests/stream.test.ts
-& $gstNode node_modules/vitest/vitest.mjs run --maxWorkers=1 --testTimeout=15000 --reporter=dot
+& $gstNode node_modules/vitest/vitest.mjs run --maxWorkers=1 --testTimeout=15000 --reporter=dot --silent
 & $gstNode node_modules/vitest/vitest.mjs run tests/ui.test.tsx --maxWorkers=1 --testTimeout=15000 --reporter=dot
 ```
 
