@@ -1,5 +1,6 @@
-"""NeMo input policy with NVIDIA Lightning and a local fallback."""
+"""NeMo policies with explicit primary classifier failure handling."""
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar
 import math
 from pathlib import Path
@@ -8,7 +9,7 @@ import threading
 import time
 
 import requests
-from .request_timing import timed_http
+from .request_timing import timed_http, timed
 
 from .privacy import redact_sensitive
 from .telemetry import mask_trace_io, stage
@@ -78,7 +79,17 @@ class NemoGuard:
     @staticmethod
     def mask_input(text):
         """Run the NeMo masking policy at intake without loading the rail runtime."""
-        return redact_sensitive(text)
+        with timed('nemo.pii_mask'):
+            return redact_sensitive(text)
+
+    @contextmanager
+    def _locked(self):
+        with timed('nemo.lock_wait'):
+            self.lock.acquire()
+        try:
+            yield
+        finally:
+            self.lock.release()
 
     def _nvidia_request(self, endpoint, body):
         if not self.nvidia_key:
@@ -95,7 +106,8 @@ class NemoGuard:
         if response.status_code != 200:
             return None, {'status': 'unavailable', 'reason': 'http_error', 'http_status': response.status_code}
         try:
-            return response.json(), None
+            with timed('nemo.nvidia_response_decode'):
+                return response.json(), None
         except ValueError:
             return None, {'status': 'unavailable', 'reason': 'invalid_response'}
 
@@ -211,17 +223,19 @@ class NemoGuard:
             context = context or {}
             text = context.get('user_message') or context.get('last_user_message') or ''
             decision = self._input_decision.get()
-            if decision is not None and text.strip():
-                return self._lightning_allowed(text, decision)
-            return input_allowed(text)
+            with timed('nemo.input_policy_action'):
+                if decision is not None and text.strip():
+                    return self._lightning_allowed(text, decision)
+                return input_allowed(text)
 
         @action(is_system_action=True)
         async def gst_output_allowed(context=None):
             return output_allowed((context or {}).get('bot_message', ''))
 
-        self.rails.register_action(gst_mask_identifiers, name='gst_mask_identifiers')
-        self.rails.register_action(gst_input_allowed, name='gst_input_allowed')
-        self.rails.register_action(gst_output_allowed, name='gst_output_allowed')
+        with timed('nemo.action_registration'):
+            self.rails.register_action(gst_mask_identifiers, name='gst_mask_identifiers')
+            self.rails.register_action(gst_input_allowed, name='gst_input_allowed')
+            self.rails.register_action(gst_output_allowed, name='gst_output_allowed')
         self.status = 'ready'
 
     def check(self, direction, text, *, run_shadow=True, run_primary=True):
@@ -231,23 +245,28 @@ class NemoGuard:
         decision = {} if direction == 'input' and self.lightning_primary and run_primary else None
         with stage('nemo.' + direction, 'guardrail') as span:
             try:
-                from nemoguardrails.rails.llm.options import RailStatus
-                with self.lock:
+                with timed('nemo.status_import'):
+                    from nemoguardrails.rails.llm.options import RailStatus
+                with self._locked():
                     if self.loop is None:
-                        self.loop = asyncio.new_event_loop()
+                        with timed('nemo.event_loop_create'):
+                            self.loop = asyncio.new_event_loop()
                     async def run():
                         self._load()
                         token = self._input_decision.set(decision)
                         try:
-                            return await self.rails.check_async([{
-                                'role': 'user' if direction == 'input' else 'assistant', 'content': text}])
+                            with timed('nemo.check_async.' + direction):
+                                return await self.rails.check_async([{
+                                    'role': 'user' if direction == 'input' else 'assistant', 'content': text}])
                         finally:
                             self._input_decision.reset(token)
-                    result = self.loop.run_until_complete(run())
-                status = 'passed' if result.status == RailStatus.PASSED or (
-                    direction == 'input' and result.status == RailStatus.MODIFIED
-                    and result.content == self.mask_input(text)
-                ) else 'blocked'
+                    with timed('nemo.event_loop_run.' + direction):
+                        result = self.loop.run_until_complete(run())
+                with timed('nemo.interpret_result'):
+                    status = 'passed' if result.status == RailStatus.PASSED or (
+                        direction == 'input' and result.status == RailStatus.MODIFIED
+                        and result.content == self.mask_input(text)
+                    ) else 'blocked'
             except Exception:
                 status = 'unavailable'
                 self.status = 'unavailable'

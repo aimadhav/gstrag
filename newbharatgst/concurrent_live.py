@@ -82,6 +82,13 @@ def run_batch(slots, output):
                          worker_concurrency=slots,retrieval_preload=True,retriever='hybrid_local',
                          upload_worker_enabled=False,notification_sync_enabled=False,
                          langfuse_enabled=False)
+        result['configuration'] = {'primary_model':settings.indierouter_model,
+            'generation':settings.generation,'fallback_model':settings.gemini_model,
+            'max_output_tokens':settings.indierouter_max_output_tokens,
+            'retriever':settings.retriever,'reranker':settings.reranker,
+            'nemo_enabled':settings.nemo_enabled,'lightning_primary':settings.nemo_lightning_primary,
+            'firm_export_primary':settings.indierouter_allow_firm_content,
+            'firm_export_backup':settings.gemini_allow_firm_content}
         store=Store(settings.db_path)
         for i in range(5):store.create_user('load'+str(i),PASSWORDS.hash('temporary-benchmark-password'), 'plus' if i%2==0 else 'pro')
         sock=socket.socket();sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1];sock.close()
@@ -130,8 +137,9 @@ def run_batch(slots, output):
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--slots',type=int,required=True,choices=(1,2,4));args=parser.parse_args()
-    instrument();run_batch(args.slots,f'tmp/reddit_live_{args.slots}.json')
+    parser=argparse.ArgumentParser();parser.add_argument('--slots',type=int,required=True,choices=(1,2,4));parser.add_argument('--label',default='reddit_live');args=parser.parse_args()
+    if not args.label.replace('_','').isalnum():raise ValueError('Label must contain only letters, numbers and underscores')
+    instrument();run_batch(args.slots,f'tmp/{args.label}_{args.slots}.json')
 
 
 if __name__=='__main__':main()
