@@ -41,8 +41,3 @@ def sanitize_payload(value):
     if isinstance(value, (list, tuple)):
         return [sanitize_payload(item) for item in value]
     return value
-
-
-def require_sanitized(value):
-    if sanitize_payload(value) != value:
-        raise ValueError('sensitive_identifier_at_provider_boundary')

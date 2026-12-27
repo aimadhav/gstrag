@@ -6,7 +6,6 @@ No upload, parse or review automatically indexes vectors or activates a source.
 from contextlib import contextmanager
 from io import BytesIO
 import json
-import sqlite3
 import threading
 
 from .ingestion import parse_pdf, read_json

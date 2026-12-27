@@ -211,7 +211,6 @@ def assemble_context(hits, units, parents, tokenizer, budget, mode, plan):
 
 def run_benchmark(args):
     from transformers import AutoTokenizer
-    import numpy as np
 
     questions_file = read_json(args.questions)
     if questions_file.get("annotation_status") not in {"reviewed", "source_audited"} and not args.allow_draft_labels:

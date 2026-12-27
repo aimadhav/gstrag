@@ -14,6 +14,8 @@ The [same-question DeepSeek/GLM comparison](DEEPSEEK_VS_GLM_CONCURRENT.md) repor
 
 The [Pinecone root-cause investigation](PINECONE_ROOT_CAUSE.md) contains randomized fresh/reused connection measurements, TCP/TLS phases, provider latency headers and an observed five-second IPv4 connection failure followed by address fallback. The diagnostic scripts are read-only and issue no model calls.
 
+The [backend cleanup and size inventory](BACKEND_CLEANUP_AND_SIZE.md) lists verified unused-code removals and separates serving/admin dependencies from operator/evaluation modules. Counts exclude tests, documentation, frontend, data, model weights and installed dependencies. Run `backend_inventory.py` to refresh the per-file inventory.
+
 The rebuild uses the existing Python and React entry points. This folder contains the rebuild documentation. Source stays under `src/gst_rag` and `frontend/src` to keep one application and avoid a second divergent implementation.
 
 The deployment boundary is currently one backend process per SQLite queue with bounded concurrent jobs. The project must not be described as horizontally scalable until claim leases and multi-instance ownership are implemented and verified. Measured local retrieval latency does not establish full answer latency. The five-second answer target remains subject to generation and independent verification measurements.
