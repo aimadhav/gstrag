@@ -9,6 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 import numpy as np
+from .request_timing import timed
 
 from .privacy import redact_sensitive
 from .vector_store import DIMENSION, Jina, NAMESPACES, namespaces_for
@@ -149,13 +150,20 @@ class LocalVectorStore:
         namespaces = namespaces_for(plan)
         if type(top_k) is not int or not 1 <= top_k <= 100:
             raise ValueError("top_k outside demo bounds")
-        query = _normalized(query_vector)
+        with timed('vector.normalize_query'):
+            query = _normalized(query_vector)
         if self._groups is None:
             raise ValueError("Connect to the complete local snapshot first")
         found = []
         for namespace in namespaces:
-            records, matrix = self._groups[namespace]
-            scores = matrix @ query
-            for index in np.argsort(-scores, kind="stable")[:top_k]:
-                found.append((self._copies[namespace][index].copy(), float(scores[index])))
-        return sorted(found, key=lambda pair: (-pair[1], pair[0]["chunk_id"]))
+            with timed('vector.namespace.' + namespace):
+                records, matrix = self._groups[namespace]
+                with timed('vector.cosine_scores'):
+                    scores = matrix @ query
+                with timed('vector.sort_select'):
+                    indices = np.argsort(-scores, kind='stable')[:top_k]
+                with timed('vector.hydrate'):
+                    for index in indices:
+                        found.append((self._copies[namespace][index].copy(), float(scores[index])))
+        with timed('vector.merge_sort'):
+            return sorted(found, key=lambda pair: (-pair[1], pair[0]["chunk_id"]))
