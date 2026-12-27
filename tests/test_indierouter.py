@@ -42,6 +42,7 @@ class Provider:
 class IndieRouterTests(unittest.TestCase):
     def setUp(self):
         self.settings = Settings(Path('.'), Path('unused'), 'x' * 32, generation='indierouter',
+                                 indierouter_model='glm-5.3-flash',
                                  indierouter_key='synthetic', gemini_key='synthetic-backup')
 
     def test_wire_and_usage(self):
@@ -66,6 +67,18 @@ class IndieRouterTests(unittest.TestCase):
                 with self.assertRaises(GenerationError):
                     client.generate({})
             self.assertEqual(backup.calls, expected)
+
+    def test_deepseek_disables_thinking_for_draft_and_verifier(self):
+        from dataclasses import replace
+        settings = replace(self.settings, indierouter_model='deepseek-v4.1-flash')
+        session = Session()
+        client = IndieRouterClient(settings, session)
+        client.generate({'question': 'Synthetic GST question'})
+        client.verify({'question': 'Synthetic verifier'})
+        for _, kwargs in session.calls:
+            self.assertEqual(kwargs['json']['model'], 'deepseek-v4.1-flash')
+            self.assertEqual(kwargs['json']['chat_template_kwargs'], {'thinking': False})
+            self.assertNotIn('extra_body', kwargs['json'])
 
     def test_content_block_never_falls_back(self):
         session = Session()

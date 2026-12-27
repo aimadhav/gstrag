@@ -44,7 +44,7 @@ class Settings:
     nemo_nvidia_model: str = NVIDIA_MODEL
     nemo_lightning_primary: bool = False
     indierouter_key: str | None = field(default=None, repr=False)
-    indierouter_model: str = "glm-5.3-flash"
+    indierouter_model: str = "deepseek-v4.1-flash"
     indierouter_allow_firm_content: bool = False
     indierouter_max_output_tokens: int = 4096
     worker_concurrency: int = 1
@@ -64,8 +64,8 @@ class Settings:
         if self.generation not in {"gemini", "indierouter", "off"}:
             raise ValueError("GST_GENERATION must be indierouter, gemini or off")
         import re
-        if not re.fullmatch(r"glm-[a-z0-9.-]{1,64}", self.indierouter_model):
-            raise ValueError("INDIEROUTER_MODEL must be a plain GLM model ID")
+        if not re.fullmatch(r"(?:glm-[a-z0-9.-]{1,64}|deepseek-v4\.1-flash)", self.indierouter_model):
+            raise ValueError("INDIEROUTER_MODEL must be a supported GLM ID or deepseek-v4.1-flash")
         if not 256 <= self.indierouter_max_output_tokens <= 32768:
             raise ValueError("INDIEROUTER_MAX_OUTPUT_TOKENS must be between 256 and 32768")
         if self.reranker not in {"off", "jina"}:
@@ -135,7 +135,7 @@ class Settings:
                    nemo_nvidia_model=os.environ.get('GST_NEMO_NVIDIA_MODEL', NVIDIA_MODEL),
                    nemo_lightning_primary=os.environ.get('GST_NEMO_LIGHTNING_PRIMARY', 'true').lower() == 'true',
                    indierouter_key=os.environ.get('INDIEROUTER_API_KEY', '').strip() or None,
-                   indierouter_model=os.environ.get('INDIEROUTER_MODEL', 'glm-5.3-flash'),
+                   indierouter_model=os.environ.get('INDIEROUTER_MODEL', 'deepseek-v4.1-flash'),
                    indierouter_allow_firm_content=os.environ.get('INDIEROUTER_ALLOW_FIRM_CONTENT', 'false').lower() == 'true',
                    indierouter_max_output_tokens=int(os.environ.get('INDIEROUTER_MAX_OUTPUT_TOKENS', '4096')))
 

@@ -194,15 +194,18 @@ class IndieRouterClient:
                 'messages': [{'role': 'system', 'content': sanitize_payload(prompt) +
                               '\nReturn a JSON object matching this schema:\n' + json.dumps(schema)},
                              {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]}
+        if self.settings.indierouter_model == 'deepseek-v4.1-flash':
+            body['chat_template_kwargs'] = {'thinking': False}
+        label = 'deepseek' if self.settings.indierouter_model == 'deepseek-v4.1-flash' else 'glm'
         try:
-            response = _provider_http(_GLM_CONCURRENCY, 'http.glm.chat', self.session.post, 'https://api.indierouter.ai/v1/chat/completions',
+            response = _provider_http(_GLM_CONCURRENCY, 'http.' + label + '.chat', self.session.post, 'https://api.indierouter.ai/v1/chat/completions',
                 json=body, headers={'Authorization': 'Bearer ' + self.settings.indierouter_key,
                                    'Content-Type': 'application/json'},
                 allow_redirects=False)
         except requests.RequestException:
             raise GenerationError('provider_unavailable') from None
         from .request_timing import log
-        log.info(json.dumps({'event': 'glm.http_status', 'status': response.status_code}))
+        log.info(json.dumps({'event': label + '.http_status', 'status': response.status_code}))
         if response.status_code == 422:
             raise GenerationError('provider_safety_blocked')
         if response.status_code != 200:
@@ -219,7 +222,7 @@ class IndieRouterClient:
             from .request_timing import log
             usage = payload.get('usage') or {}
             finish = choice.get('finish_reason')
-            log.info(json.dumps({'event': 'glm.response_metadata',
+            log.info(json.dumps({'event': label + '.response_metadata',
                 'finish_reason': finish if finish in {'stop', 'length', 'content_filter', 'tool_calls'} else 'other',
                 'max_output_tokens': body['max_tokens'],
                 **{k: usage[k] for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')
